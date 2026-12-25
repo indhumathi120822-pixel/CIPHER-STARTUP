@@ -1,14 +1,23 @@
 """Argon2id passwords, JWT session cookie, audit log (SPEC section 12)."""
 import getpass
+import importlib
 import os
 import secrets
 import sys
 import time
 from datetime import datetime, timezone
 
-import jwt
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerifyMismatchError
+try:
+    jwt = importlib.import_module("jwt")
+except ImportError as exc:
+    raise RuntimeError("Missing auth dependency: install 'PyJWT'") from exc
+
+try:
+    argon2 = importlib.import_module("argon2")
+    PasswordHasher = argon2.PasswordHasher
+    exceptions = argon2.exceptions
+except ImportError as exc:
+    raise RuntimeError("Missing auth dependency: install 'argon2-cffi'") from exc
 
 from . import db
 
@@ -47,7 +56,7 @@ def check_login(conn, username: str, password: str):
     row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
     try:
         _ph.verify(row["pw_hash"] if row else _DUMMY, password)
-    except (VerifyMismatchError, InvalidHashError):
+    except (exceptions.VerifyMismatchError, exceptions.InvalidHashError):
         return None
     return row
 

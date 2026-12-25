@@ -8,6 +8,7 @@ per-scan temp directory, then run the ordinary local-folder pipeline over it. Gi
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,7 +62,14 @@ def _force_writable(func, target, _exc):
 
 
 def _cleanup(path: Path) -> callable:
-    return lambda: shutil.rmtree(path, onexc=_force_writable)
+    def _rm():
+        if not path.exists():
+            return
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_force_writable)
+        else:
+            shutil.rmtree(path, onerror=_force_writable)
+    return _rm
 
 
 def from_upload(kind: str, files: list[tuple[str, bytes]]) -> Resolved:
@@ -116,10 +124,10 @@ def from_upload(kind: str, files: list[tuple[str, bytes]]) -> Resolved:
                 target_file.parent.mkdir(parents=True, exist_ok=True)
                 target_file.write_bytes(data)
     except extract.UnsafeArchive:
-        shutil.rmtree(dest, ignore_errors=True)
+        _cleanup(dest)()
         raise
     except Exception:
-        shutil.rmtree(dest, ignore_errors=True)
+        _cleanup(dest)()
         raise
 
     scan_path = dest
@@ -147,7 +155,7 @@ def from_git(path: str | None, remote_url: str | None, authorized: bool) -> Reso
         try:
             sha = gitsource.clone_remote(remote_url, dest, authorized)
         except gitsource.GitError:
-            shutil.rmtree(dest, ignore_errors=True)
+            _cleanup(dest)()
             raise
         return Resolved(dest, _cleanup(dest), {"source_kind": "git", "source_ref": remote_url, "commit": sha})
     local = validate_local_path(path or "")

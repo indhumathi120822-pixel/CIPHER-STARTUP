@@ -1,4 +1,5 @@
 """CycloneDX 1.6 CBOM (SPEC section 10) + migration roadmap. Metadata only: no key material."""
+import importlib
 import json
 import uuid
 from datetime import datetime, timezone

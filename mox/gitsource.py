@@ -3,6 +3,7 @@ scans like a local folder, plus records the checked-out commit SHA. A remote URL
 one of the only outbound network paths in the product (with the D7 git push and the live TLS probe); it
 goes through netguard and is counted (AGENTS.md "Air-gap").
 """
+import os
 import subprocess
 from pathlib import Path
 
@@ -15,7 +16,7 @@ def commit_sha(path: Path) -> str | None:
     """The checked-out commit of a local clone, or None if `path` is not inside a git working tree."""
     try:
         out = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
-                              text=True, timeout=10)
+                             text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
@@ -30,12 +31,22 @@ def clone_remote(url: str, dest: Path, authorized: bool) -> str | None:
 
     if not authorized:
         raise GitError("cloning a remote repository is an outbound network call; it needs explicit authorisation")
+    url = url.strip()
     if "://" not in url and not url.startswith("git@"):
         raise GitError(f"not a git remote URL: {url}")
+    if url.startswith("-"):
+        raise GitError("invalid git remote URL")
+
     netguard.record_external(url)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
-        out = subprocess.run(["git", "clone", "--depth", "1", url, str(dest)],
-                             capture_output=True, text=True, timeout=120)
+        out = subprocess.run(
+            ["git", "clone", "--depth", "1", "--", url, str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
     except subprocess.TimeoutExpired as e:
         raise GitError(f"git clone timed out: {e}") from e
     except OSError as e:

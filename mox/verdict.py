@@ -1,5 +1,6 @@
 """Verdict (CONTAIN / ACCEPT / MIGRATE), PQC replacement map, migration wave (SPEC section 8)."""
 from .score import purpose
+
 MLKEM_NOTE = "ML-KEM-768 public key 1,184 B (vs 32 B X25519) - larger TLS handshake"
 MLDSA_NOTE = "ML-DSA-65 signature 3,309 B (vs 256 B RSA-2048 / 64 B ECDSA P-256) - larger tokens and certs"
 MLKEM = "ML-KEM-768 (X25519MLKEM768 hybrid)"
@@ -7,7 +8,6 @@ MLDSA = "ML-DSA-65 (hybrid first)"
 _SIG = {"ECDSA", "EdDSA", "DSA"}
 _KEX = {"DH", "ECDH", "X25519"}
 _PATCHABLE = {"code", "configs", "dependencies", "certificates"}
-
 
 def replacements(asset: dict) -> list[dict]:
     out, seen = [], set()
@@ -45,7 +45,6 @@ def replacements(asset: dict) -> list[dict]:
         add(asset["algorithm"], "upgrade to a PQC-capable release (e.g. OpenSSL 3.5+); verify usage first")
     return out
 
-
 def wave(tier: str, exposure: int | None, verdict: str, status: str = "") -> tuple[int, str]:
     """1 = most urgent ... 5 = validate/attest. Returns (wave, reason in words). docs/SCORING.md §4.
     exposure is None when Mosca does not apply (no identified algorithm)."""
@@ -68,13 +67,11 @@ def wave(tier: str, exposure: int | None, verdict: str, status: str = "") -> tup
                    f"so it starts in wave 2 whatever its {tier} risk tier")
     return min(4, base + 1), f"{tier} risk tier and not quantum-exposed yet (Mosca {e}), so one wave after its tier"
 
-
 _STATUS_WORDS = {"disallowed": "disallowed today", "deprecated": "deprecated today", "not_approved": "not approved",
                  "approved": "approved today", "hybrid": "a hybrid post-quantum group", "pending": "pending standardisation",
                  "unknown": "unrated (no NIST rule matches its name or key size)"}
 _QUANTUM_WORDS = {"shor": "Shor-breakable", "grover": "Grover-weakened only", "none": "not quantum-weakened"}
 _EVIDENCE_NOTE = {"unverified": " (use not proven)", "textual": " (a string match, not a parsed artefact)"}
-
 
 def _facts(asset: dict, sc: dict) -> str:
     """The inputs that produced this verdict, in words: NIST status and its source, quantum class, Mosca, evidence."""
@@ -97,6 +94,23 @@ def _facts(asset: dict, sc: dict) -> str:
     evidence = f"evidence {b['evidence_label'].lower()}{_EVIDENCE_NOTE.get(b['evidence'], '')}"
     return f"{status}; {_QUANTUM_WORDS[b['quantum']]}; {mosca}; {evidence}"
 
+def _ticket_payload(asset: dict, sc: dict, verdict: str, wave_num: int, reps: list[dict], recs: list[str]) -> dict | None:
+    """Generate a copy-pasteable engineering ticket (Jira/ServiceNow/GitHub) for actionable findings."""
+    if verdict == "ACCEPT":
+        return None
+    locs = [f"{f['file']}:{f['line']}" for f in asset["findings"][:5]]
+    loc_str = ", ".join(locs) + (f" (+{len(asset['findings']) - 5} more)" if len(asset["findings"]) > 5 else "")
+    target_alg = reps[0]["to"] if reps else "PQC-compliant cryptographic controls"
+    sla = f" (SLA: {sc['sla_days']} days)" if sc.get("sla_days") else ""
+    return {
+        "title": f"[{verdict}][Wave {wave_num}][{sc['tier']}] Remediate {asset['label']} -> {target_alg}",
+        "summary": (
+            f"Asset: {asset['label']} | Risk Score: {sc['score']} ({sc['tier']}){sla}\n"
+            f"Locations: {loc_str}\n"
+            f"Recommended Target: {target_alg}\n"
+            f"Action Steps: {'; '.join(recs)}"
+        ),
+    }
 
 def decide(asset: dict, sc: dict) -> dict:
     b = sc["breakdown"]
@@ -114,8 +128,11 @@ def decide(asset: dict, sc: dict) -> dict:
                "too long to patch in place" if y >= 5 else
                "CONTAIN because no location can be patched in place (only "
                + ", ".join(sorted({f['plane'] for f in asset['findings']})) + ")")
-        rec = ["Segment the network path to this asset", "Front it with a crypto-agile gateway",
-               "Shorten key lifetime / rotate more often"]
+        rec = [
+            "Segment the network path to this asset (Zero-Trust micro-segmentation)",
+            "Front it with a crypto-agile gateway (e.g., Envoy Proxy or Nginx PQC TLS termination)",
+            "Shorten key lifetime / rotate keys more frequently until vendor upgrade",
+        ]
     elif exp is None and sc["tier"] == "Low" and not broken:
         # A library or package name with no identified algorithm: nothing to migrate until a call site is found.
         v = "ACCEPT"
@@ -143,6 +160,14 @@ def decide(asset: dict, sc: dict) -> dict:
         rec = ["Replace per the PQC map", "Deploy hybrid first, then retire the classical algorithm"]
     why = f"{_facts(asset, sc)}. {why}"
     reps = replacements(asset)
-    return {"verdict": v, "reason": why, "recommendations": rec, "replacements": reps,
-            "size_notes": sorted({r["note"] for r in reps if r["note"]}),
-            "wave": (w := wave(sc["tier"], exp, v, b["base_status"]))[0], "wave_reason": w[1]}
+    w = wave(sc["tier"], exp, v, b["base_status"])
+    return {
+        "verdict": v,
+        "reason": why,
+        "recommendations": rec,
+        "replacements": reps,
+        "size_notes": sorted({r["note"] for r in reps if r["note"]}),
+        "wave": w[0],
+        "wave_reason": w[1],
+        "ticket": _ticket_payload(asset, sc, v, w[0], reps, rec),
+    }

@@ -1,4 +1,5 @@
 """Scan orchestrator: walks a tree, dispatches files to the 7 plane plugins, dedupes, stores results."""
+import fnmatch
 import json
 import os
 import time
@@ -12,8 +13,33 @@ from .planes import binaries, certs, code, configs, containers, deps, tls
 FILE_PLANES = (code, deps, configs, certs, containers)
 ALL_PLANES = FILE_PLANES + (binaries, tls)  # display order; tls is the only plane that opens a socket
 PROGRESS_EVERY_S = 0.03  # live Detect progress: at most one snapshot per 30 ms (plus a final one)
-SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist"}
-SKIP_SUFFIXES = {".db", ".bak", ".pyc", ".log"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", ".idea", ".vscode"}
+SKIP_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".bak", ".pyc", ".pyo", ".log", ".tmp"}
+MAX_SCAN_FILE_BYTES = 100 * 1024 * 1024   # 100 MB per-file safety cap against RAM exhaustion
+MAX_DB_SNAPSHOT_BYTES = 512 * 1024        # 512 KB cap for storing source text snapshots in local SQLite
+
+
+def _load_ignore_patterns(root: Path) -> list[str]:
+    """Read optional .moxignore patterns from target root so enterprises can exclude test/mock trees."""
+    ignore_file = Path(root) / ".moxignore"
+    if not ignore_file.is_file():
+        return []
+    patterns = []
+    try:
+        for line in ignore_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                patterns.append(s.rstrip("/"))
+    except OSError:
+        return []
+    return patterns
+
+
+def _is_ignored(rel_posix: str, name: str, patterns: list[str]) -> bool:
+    for pat in patterns:
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat) or rel_posix.startswith(pat + "/"):
+            return True
+    return False
 
 
 class Ctx:
@@ -21,6 +47,7 @@ class Ctx:
         self.depth = 0
         self.errors: list[str] = []
         self.files_scanned = 0
+        self.files_skipped = 0
         self.bytes_read = 0  # size on disk of every top-level file actually claimed by a plane (Scan ledger footer)
         self.seen: set = set()
         self.enabled = enabled if enabled is not None else {p.NAME for p in ALL_PLANES if p is not tls}
@@ -33,6 +60,13 @@ class Ctx:
         self._last_emit = 0.0
 
     def claim(self, path: Path) -> list:
+        try:
+            if path.stat().st_size > MAX_SCAN_FILE_BYTES:
+                self.files_skipped += 1
+                self.errors.append(f"ingest: {path.name}: skipped file exceeding {MAX_SCAN_FILE_BYTES // (1024 * 1024)} MB limit")
+                return []
+        except OSError:
+            return []
         claimed = [p for p in FILE_PLANES if p.NAME in self.enabled and p.wants(path)]
         if not claimed and binaries.NAME in self.enabled and binaries.looks_binary(path):
             claimed = [binaries]
@@ -83,16 +117,30 @@ class Ctx:
         return out
 
     @staticmethod
-    def walk(root: Path):
+    def walk(root: Path, ignore_patterns: list[str] | None = None):
         base = Path(root).resolve()
+        patterns = _load_ignore_patterns(base) if ignore_patterns is None else ignore_patterns
         for dirpath, dirnames, filenames in os.walk(root):  # os.walk does not follow directory symlinks
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            cur_dir = Path(dirpath)
+            rel_dir = cur_dir.relative_to(root).as_posix()
+            kept_dirs = []
+            for d in sorted(dirnames):
+                if d in SKIP_DIRS:
+                    continue
+                d_rel = f"{rel_dir}/{d}" if rel_dir != "." else d
+                if patterns and _is_ignored(d_rel, d, patterns):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for name in sorted(filenames):
                 p = Path(dirpath, name)
                 if p.suffix.lower() in SKIP_SUFFIXES or not p.is_file():
                     continue
                 if p.is_symlink() and base not in p.resolve().parents:
                     continue  # never read outside the folder the user chose
+                f_rel = f"{rel_dir}/{name}" if rel_dir != "." else name
+                if patterns and _is_ignored(f_rel, name, patterns):
+                    continue
                 yield p
 
     def scan_tree(self, root: Path, prefix: str = "", depth: int | None = None, plan=None) -> list[Finding]:
@@ -176,10 +224,10 @@ class _Stages:
             self.on_stage(self.events[-1])
 
 
-def store_scan_files(conn, scan_id: int, root: Path) -> None:
+def store_scan_files(conn, scan_id: int, root: Path, ignore_patterns: list[str] | None = None) -> None:
     base = Path(root).resolve()
     rows = []
-    for p in Ctx.walk(root):
+    for p in Ctx.walk(root, ignore_patterns=ignore_patterns):
         try:
             rel = p.relative_to(base).as_posix()
         except ValueError:
@@ -189,6 +237,9 @@ def store_scan_files(conn, scan_id: int, root: Path) -> None:
             rows.append((scan_id, rel, None, 1))
             continue
         try:
+            if p.stat().st_size > MAX_DB_SNAPSHOT_BYTES:
+                rows.append((scan_id, rel, None, 1))
+                continue
             txt = p.read_text(encoding="utf-8")
             if "PRIVATE KEY" in txt:
                 rows.append((scan_id, rel, None, 1))
@@ -227,8 +278,10 @@ def scan(target: str | Path, probe: str | None = None, probes: list[str] | None 
     ctx = Ctx(enabled, on_progress)
     if probe_list:
         ctx.plane_total[tls.NAME] = len(probe_list)
-    plan = ctx.plan(list(ctx.walk(target)))
-    mark("Ingest", len(plan), {"files": len(plan), "planes": dict(ctx.plane_total)})
+    ignore_patterns = _load_ignore_patterns(target)
+    plan = ctx.plan(list(ctx.walk(target, ignore_patterns=ignore_patterns)))
+    mark("Ingest", len(plan), {"files": len(plan), "planes": dict(ctx.plane_total),
+                               "ignored_rules": len(ignore_patterns)})
     ctx.progress(final=True)
     findings = ctx.scan_tree(target, plan=plan)
     for raw in probe_list:
@@ -249,9 +302,12 @@ def scan(target: str | Path, probe: str | None = None, probes: list[str] | None 
     ctx.progress(final=True)
     findings = _dedupe(findings)
     seconds = round(time.perf_counter() - t0, 3)
-    planes: dict[str, int] = {}
+    elapsed = max(seconds, 0.001)
+    files_per_sec = round(ctx.files_scanned / elapsed, 1)
+    mb_per_sec = round((ctx.bytes_read / (1024 * 1024)) / elapsed, 2)
+    planes_map: dict[str, int] = {}
     for f in findings:
-        planes[f.plane] = planes.get(f.plane, 0) + 1
+        planes_map[f.plane] = planes_map.get(f.plane, 0) + 1
     report = plane_report(ctx, findings, probe_list)
     probe_error = (ctx.plane_err.get(tls.NAME) or [None])[0]
     probe_col = ", ".join(probe_list) or None
@@ -263,11 +319,11 @@ def scan(target: str | Path, probe: str | None = None, probes: list[str] | None 
     cur = conn.execute(
         "INSERT INTO scans(target,probe,started_at,seconds,files_scanned,planes_hit,findings_count,probe_error,"
         "planes_run,planes_off,project_id,source_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (str(target), probe_col, started, seconds, ctx.files_scanned, json.dumps(planes), len(findings), probe_error,
+        (str(target), probe_col, started, seconds, ctx.files_scanned, json.dumps(planes_map), len(findings), probe_error,
          json.dumps(planes_run), json.dumps(planes_off), project_id, source_ref))
     scan_id = cur.lastrowid
     store_findings(conn, scan_id, findings)
-    store_scan_files(conn, scan_id, target)
+    store_scan_files(conn, scan_id, target, ignore_patterns=ignore_patterns)
     conn.commit()
     mark.last = time.perf_counter()  # DB write time is not part of the Correlate stage duration
     from .analyze import analyze
@@ -281,7 +337,9 @@ def scan(target: str | Path, probe: str | None = None, probes: list[str] | None 
     cov = coverage.delta(conn, conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone())
     if own:
         conn.close()
-    return {"assets": len(assets), "scan_id": scan_id, "target": str(target), "files_scanned": ctx.files_scanned, "seconds": seconds,
-            "planes": planes, "planes_run": planes_run, "planes_off": planes_off, "findings": len(findings),
-            "verify_first": verify, "probe_error": probe_error, "probes": probe_list, "errors": ctx.errors, "net": net,
-            "bytes_read": ctx.bytes_read, "coverage": cov, "coverage_warning": coverage.warning(cov)}
+    return {"assets": len(assets), "scan_id": scan_id, "target": str(target), "files_scanned": ctx.files_scanned,
+            "files_skipped": ctx.files_skipped, "seconds": seconds, "files_per_sec": files_per_sec,
+            "mb_per_sec": mb_per_sec, "planes": planes_map, "planes_run": planes_run, "planes_off": planes_off,
+            "findings": len(findings), "verify_first": verify, "probe_error": probe_error, "probes": probe_list,
+            "errors": ctx.errors, "net": net, "bytes_read": ctx.bytes_read, "coverage": cov,
+            "coverage_warning": coverage.warning(cov)}

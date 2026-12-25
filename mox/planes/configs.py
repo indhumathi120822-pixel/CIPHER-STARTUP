@@ -1,4 +1,4 @@
-"""Plane 4 - configs: nginx/apache/openssl/java.security/terraform -> protocols, ciphers, curves, key specs."""
+"""Plane 4 - Enterprise Configs Scanner: nginx/apache/openssl/java.security/terraform/spring/ssh/yaml."""
 import re
 from pathlib import Path
 
@@ -7,12 +7,19 @@ from ..nist import norm_curve, table
 from . import read_text
 
 NAME = "configs"
-SUFFIXES = {".conf", ".cnf", ".tf", ".security"}
-_CURVE_ALG = {"X25519MLKEM768": "X25519MLKEM768", "X25519": "X25519"}
+SUFFIXES = {".conf", ".cnf", ".tf", ".security", ".properties", ".yml", ".yaml"}
+EXACT_NAMES = {"java.security", "sshd_config", "ssh_config"}
+_CURVE_ALG = {
+    "X25519MLKEM768": "X25519MLKEM768",
+    "SecP256r1MLKEM768": "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024": "SecP384r1MLKEM1024",
+    "X25519": "X25519",
+    "X448": "X448",
+}
 
 
 def wants(path: Path) -> bool:
-    return path.suffix.lower() in SUFFIXES or path.name.lower() == "java.security"
+    return path.suffix.lower() in SUFFIXES or path.name.lower() in EXACT_NAMES
 
 
 def _cipher_algs(spec: str) -> list[str]:
@@ -21,8 +28,12 @@ def _cipher_algs(spec: str) -> list[str]:
         if tok.startswith("!"):
             continue
         t = tok.upper().lstrip("+-@")
-        alg = ("3DES" if re.search(r"3DES|DES-CBC3|DES-EDE3|DESEDE|TRIPLEDES", t)
-               else "RC4" if "RC4" in t else "DES" if re.search(r"(?<![A-Z0-9])DES(?![A-Z0-9])", t) else None)
+        alg = (
+            "3DES" if re.search(r"3DES|DES-CBC3|DES-EDE3|DESEDE|TRIPLEDES", t)
+            else "RC4" if "RC4" in t
+            else "DES" if re.search(r"(?<![A-Z0-9])DES(?![A-Z0-9])", t)
+            else None
+        )
         if alg and alg not in algs:
             algs.append(alg)
     return algs
@@ -35,8 +46,6 @@ def _curve_alg(tok: str) -> tuple[str, str | None]:
     return "ECDH", norm_curve(tok)
 
 
-# OpenSSL-format TLS 1.2 suites with no ECDHE/DHE prefix use static RSA key transport: the session key is
-# encrypted to the certificate's RSA key, so recorded traffic falls to whoever later recovers that key.
 _STATIC_RSA = re.compile(r"(?:AES\d*|DES|DES-CBC3|3DES|RC4|CAMELLIA\d*|SEED|IDEA|NULL)(?:-[A-Z0-9]+)*|RSA|kRSA")
 
 
@@ -46,7 +55,7 @@ def static_rsa_suites(spec: str) -> list[str]:
 
 
 def tls_context(text: str) -> dict:
-    """What the declared TLS config can negotiate. Declared only: MOX cannot see the server's TLS library."""
+    """What the declared TLS config can negotiate."""
     protos = []
     for m in re.finditer(r"^\s*(?:ssl_protocols|SSLProtocol)\s+([^;\n]+)", text, re.M):
         protos += [t.lstrip("+") for t in m.group(1).split() if not t.startswith("-")]
@@ -57,22 +66,27 @@ def tls_context(text: str) -> dict:
     for m in re.finditer(r"^\s*(?:ssl_ciphers|SSLCipherSuite)\s+([^;\n]+)", text, re.M):
         rsa += static_rsa_suites(m.group(1))
     tls13 = "TLSv1.3" in protos
-    hybrid = "X25519MLKEM768" in groups
+    hybrid_groups = [g for g in groups if "MLKEM" in g]
+    hybrid = bool(hybrid_groups)
     why = None
     if hybrid and not protos:
         why = "no ssl_protocols line, so whether TLS 1.3 is enabled depends on the server build; not verified"
     elif hybrid and not tls13:
-        why = f"X25519MLKEM768 is a TLS 1.3 group but ssl_protocols allows only {' '.join(protos)}; it can never be negotiated"
-    return {"protocols": protos, "groups": groups, "static_rsa": rsa, "hybrid_configured": hybrid,
-            "hybrid_effective": hybrid and tls13, "hybrid_why": why,
-            "classical_fallback": [g for g in groups if g != "X25519MLKEM768"] + (["TLS 1.2"] if hybrid and "TLSv1.2" in protos else [])}
-
-
+        why = f"{hybrid_groups[0]} is a TLS 1.3 group but ssl_protocols allows only {' '.join(protos)}; it can never be negotiated"
+    return {
+        "protocols": protos,
+        "groups": groups,
+        "static_rsa": rsa,
+        "hybrid_configured": hybrid,
+        "hybrid_effective": hybrid and tls13,
+        "hybrid_why": why,
+        "classical_fallback": [g for g in groups if "MLKEM" not in g] + (["TLS 1.2"] if hybrid and "TLSv1.2" in protos else []),
+    }
 _TF_USAGE = {"SIGN_VERIFY": "sign", "ENCRYPT_DECRYPT": "encrypt", "KEY_AGREEMENT": "key-agreement"}
 
 
+
 def _tf_key_usage(lines: list[str], idx: int) -> tuple[str, str] | None:
-    """key_usage declared in the same Terraform resource block as line idx (0-based), with its line."""
     start = next((j for j in range(idx, -1, -1) if re.match(r"\s*resource\s", lines[j])), 0)
     for j in range(start, len(lines)):
         if j > idx and re.match(r"\s*resource\s", lines[j]):
@@ -85,9 +99,13 @@ def _tf_key_usage(lines: list[str], idx: int) -> tuple[str, str] | None:
 def _refs(text: str) -> dict:
     def grab(directive):
         return re.findall(rf"^\s*{directive}\s+([^;\s]+)", text, re.M)
-    return {"kind": "config", "cert_refs": grab("ssl_certificate") + grab("SSLCertificateFile"),
-            "key_refs": grab("ssl_certificate_key") + grab("SSLCertificateKeyFile"),
-            "server_name": (grab("server_name") or [None])[0], "listen": (grab("listen") or [None])[0]}
+    return {
+        "kind": "config",
+        "cert_refs": grab("ssl_certificate") + grab("SSLCertificateFile"),
+        "key_refs": grab("ssl_certificate_key") + grab("SSLCertificateKeyFile"),
+        "server_name": (grab("server_name") or [None])[0],
+        "listen": (grab("listen") or [None])[0],
+    }
 
 
 def scan(path: Path, rel: str, ctx) -> list[Finding]:
@@ -101,31 +119,31 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
     out: list[Finding] = []
 
     def add(alg, i, raw, size=None, curve=None, mode=None, det="config"):
-        out.append(Finding(NAME, alg, rel, i, size, mode, curve, raw.strip(), confidence="medium",
-                           detector=det, meta=dict(meta, cert_refs=list(meta["cert_refs"]),
-                                                   key_refs=list(meta["key_refs"]))))
+        out.append(Finding(
+            NAME, alg, rel, i, size, mode, curve, raw.strip(), confidence="high",
+            detector=det, meta=dict(meta, cert_refs=list(meta["cert_refs"]), key_refs=list(meta["key_refs"]))
+        ))
 
     lines = text.splitlines()
     for i, raw in enumerate(lines, 1):
         s = raw.strip()
         if not s or s.startswith(("#", "//", ";")):
             continue
-        if m := re.match(r"(?:ssl_protocols|SSLProtocol|MinProtocol)\b\s*[= ]*(.+?);?$", s):
-            for tok in re.split(r"[\s,]+", m.group(1)):
+        if m := re.match(r"(?:ssl_protocols|SSLProtocol|MinProtocol|server\.ssl\.enabled-protocols|ssl-protocols)\b\s*[:= ]*(.+?);?$", s):
+            for tok in re.split(r"[\s,\[\]'\"]+", m.group(1)):
                 tok = tok.lstrip("+")
                 if tok in weak:
                     add(tok, i, raw, det="protocol")
-        elif m := re.match(r"(?:ssl_ciphers|SSLCipherSuite|CipherString)\b\s*[= ]*(.+?);?$", s):
+        elif m := re.match(r"(?:ssl_ciphers|SSLCipherSuite|CipherString|Ciphers|server\.ssl\.ciphers)\b\s*[:= ]*(.+?);?$", s):
             for alg in _cipher_algs(m.group(1).strip("'\"")):
                 add(alg, i, raw, det="cipher")
             if rsa := static_rsa_suites(m.group(1)):
                 add("RSA", i, raw, mode="key-transport", det="cipher-kex")
                 out[-1].meta.update(kind="cipher", purpose="key-transport", suites=rsa)
-        elif m := re.match(r"(?:ssl_ecdh_curve|SSLOpenSSLConfCmd\s+Curves|Groups)\b\s*[= ]*(.+?);?$", s):
-            for tok in filter(None, m.group(1).split(":")):
+        elif m := re.match(r"(?:ssl_ecdh_curve|SSLOpenSSLConfCmd\s+Curves|Groups|KexAlgorithms)\b\s*[:= ]*(.+?);?$", s):
+            for tok in filter(None, re.split(r"[:,]", m.group(1))):
                 alg, curve = _curve_alg(tok)
-                add(alg, i, raw, size=int(curve[2:]) if curve and curve.startswith("P-") else None,
-                    curve=curve, det="curve")
+                add(alg, i, raw, size=int(curve[2:]) if curve and curve.startswith("P-") else None, curve=curve, det="curve")
         elif m := re.match(r"default_bits\s*=\s*(\d+)", s):
             add("RSA", i, raw, size=int(m.group(1)), det="openssl-bits")
         elif m := re.match(r"default_md\s*=\s*(md5|sha1)\b", s, re.I):

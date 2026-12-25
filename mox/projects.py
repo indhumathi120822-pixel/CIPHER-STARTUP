@@ -32,6 +32,21 @@ SHELF_LIFE_PRESETS = [
 ]
 
 
+def _ensure_owner_col(conn) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
+    if "owner" not in cols:
+        conn.execute("ALTER TABLE projects ADD COLUMN owner TEXT")
+
+
+def _ensure_unique_name(conn, name: str, exclude_id: int | None = None) -> None:
+    clean = name.strip().lower()
+    for r in conn.execute("SELECT id, name FROM projects"):
+        if exclude_id is not None and r["id"] == exclude_id:
+            continue
+        if (r["name"] or "").strip().lower() == clean:
+            raise ValueError(f"a project named '{r['name']}' already exists")
+
+
 def validate(name: str, sector: str | None, criticality: int | None, shelf_life_years: int | None) -> None:
     if not (name or "").strip():
         raise ValueError("project name is required")
@@ -44,19 +59,23 @@ def validate(name: str, sector: str | None, criticality: int | None, shelf_life_
 
 
 def create(conn, name, sector=None, system_type=None, criticality=None, shelf_life_years=None,
-           source_kind=None, source_ref=None) -> dict:
+           source_kind=None, source_ref=None, owner=None) -> dict:
+    _ensure_owner_col(conn)
     validate(name, sector, criticality, shelf_life_years)
+    _ensure_unique_name(conn, name)
+    clean_owner = (owner or "").strip() or None
     cur = conn.execute(
-        "INSERT INTO projects(name,sector,system_type,criticality,shelf_life_years,source_kind,source_ref,created_at)"
-        " VALUES(?,?,?,?,?,?,?,?)",
-        (name.strip(), sector, system_type, criticality, shelf_life_years, source_kind, source_ref,
+        "INSERT INTO projects(name,sector,system_type,criticality,shelf_life_years,source_kind,source_ref,owner,created_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (name.strip(), sector, system_type, criticality, shelf_life_years, source_kind, source_ref, clean_owner,
          datetime.now(timezone.utc).isoformat(timespec="seconds")))
     conn.commit()
     return db.get_project(conn, cur.lastrowid)
 
 
 def update(conn, project_id, name=None, sector=None, system_type=None, criticality=None,
-           shelf_life_years=None) -> dict:
+           shelf_life_years=None, owner=None) -> dict:
+    _ensure_owner_col(conn)
     row = db.get_project(conn, project_id)
     if not row:
         raise KeyError(project_id)
@@ -66,15 +85,18 @@ def update(conn, project_id, name=None, sector=None, system_type=None, criticali
         "system_type": system_type if system_type is not None else row["system_type"],
         "criticality": criticality if criticality is not None else row["criticality"],
         "shelf_life_years": shelf_life_years if shelf_life_years is not None else row["shelf_life_years"],
+        "owner": (owner.strip() or None) if owner is not None else row.get("owner"),
     }
     validate(merged["name"], merged["sector"], merged["criticality"], merged["shelf_life_years"])
+    _ensure_unique_name(conn, merged["name"], exclude_id=project_id)
     conn.execute(
-        "UPDATE projects SET name=?,sector=?,system_type=?,criticality=?,shelf_life_years=? WHERE id=?",
+        "UPDATE projects SET name=?,sector=?,system_type=?,criticality=?,shelf_life_years=?,owner=? WHERE id=?",
         (merged["name"].strip(), merged["sector"], merged["system_type"], merged["criticality"],
-         merged["shelf_life_years"], project_id))
+         merged["shelf_life_years"], merged["owner"], project_id))
     conn.commit()
     return db.get_project(conn, project_id)
 
 
 def list_all(conn) -> list[dict]:
+    _ensure_owner_col(conn)
     return [dict(r) for r in conn.execute("SELECT * FROM projects ORDER BY id DESC")]

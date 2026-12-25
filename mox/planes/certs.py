@@ -17,6 +17,27 @@ NAME = "certificates"
 EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p12", ".pfx", ".p8", ".pub"}
 P12_PASSWORDS = (None, b"", b"changeit", b"password")
 _PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.S)
+_PQC_OIDS = {
+    "1.3.6.1.4.1.2.267.12.4.4": ("ML-DSA", 44),
+    "1.3.6.1.4.1.2.267.12.6.5": ("ML-DSA", 65),
+    "1.3.6.1.4.1.2.267.12.8.7": ("ML-DSA", 87),
+    "2.16.840.1.101.3.4.3.17": ("ML-DSA", 44),
+    "2.16.840.1.101.3.4.3.18": ("ML-DSA", 65),
+    "2.16.840.1.101.3.4.3.19": ("ML-DSA", 87),
+    "2.16.840.1.101.3.4.3.20": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.4.1": ("ML-KEM", 512),
+    "2.16.840.1.101.3.4.4.2": ("ML-KEM", 768),
+    "2.16.840.1.101.3.4.4.3": ("ML-KEM", 1024),
+}
+
+
+def _check_pqc_oid(raw: bytes):
+    for oid, (alg, size) in _PQC_OIDS.items():
+        if oid.encode("ascii") in raw or bytes.fromhex(
+            "".join(f"{int(x):02x}" for x in oid.split(".")[2:])
+        ) in raw:
+            return alg, size
+    return None
 
 
 def wants(path: Path) -> bool:
@@ -93,7 +114,11 @@ def _pem_block(rel, line, kind, block: bytes) -> list[Finding]:
     except TypeError:
         return [_locked(rel, line, "encrypted private key; algorithm not inspected")]
     except Exception:
-        pass
+        pqc = _check_pqc_oid(block)
+        if pqc:
+            alg, size = pqc
+            return [Finding(NAME, alg, rel, line, size, evidence=f"PQC {kind.lower()} {alg}-{size}",
+                            confidence="high", detector="oid-parse", meta={"kind": "pqc-object"})]
     return []
 
 

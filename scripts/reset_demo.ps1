@@ -1,37 +1,23 @@
-# Deterministic demo reset (SIH recording prep): wipes the DB and operator key, then re-seeds it
-# with a REAL scan of the existing demo_target folder (never fabricated data). demo_target itself is
-# kept (same keys and certs every take); only files patched by a previous take are restored from .bak.
-#
-# Run once before each take:
-#   .\scripts\reset_demo.ps1
+# MOX Enterprise Demo Reset & Launch Script (Windows PowerShell)
 $ErrorActionPreference = "Stop"
-Set-Location (Join-Path $PSScriptRoot "..")
-$py = ".venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { throw "run .\run.ps1 once first to create .venv" }
 
-Remove-Item -Force -ErrorAction SilentlyContinue data\mox.db, data\mox.db-wal, data\mox.db-shm
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue data\keys
+Write-Host "=== 1. Cleaning old demo data ===" -ForegroundColor Cyan
+if (Test-Path "data\mox.db") { Remove-Item "data\mox.db*" -Force }
+if (Test-Path "demo_target") { Remove-Item "demo_target" -Recurse -Force }
 
-# Undo patches from previous takes: Approve-and-apply leaves <file>.bak holding the true original.
-# Without this, a second take finds nothing left to auto-fix in Remediate.
-if (Test-Path demo_target) {
-    Get-ChildItem demo_target -Recurse -File -Filter *.bak | ForEach-Object {
-        Move-Item -Force $_.FullName ($_.FullName -replace '\.bak$', '')
-    }
-}
+Write-Host "=== 2. Building synthetic gov-portal-legacy target (7 Planes) ===" -ForegroundColor Cyan
+python -m mox make-demo
 
-if (-not (Test-Path demo_target)) {
-    & $py -m mox make-demo
-    if ($LASTEXITCODE) { throw "make-demo failed" }
-}
+Write-Host "=== 3. Generating signed sector attestations (NCIIPC 6 Sectors) =cd CIPHER-STARTUP
+powershell -ExecutionPolicy Bypass -File .\scripts\reset_demo.ps1
+==" -ForegroundColor Cyan
+python -m mox demo-attestations
 
-& $py -m mox create-admin --username admin --password "DemoPass123!"
-if ($LASTEXITCODE) { throw "create-admin failed" }
+Write-Host "=== 4. Running initial baseline scan ===" -ForegroundColor Cyan
+python -m mox scan demo_target
 
-& $py -m mox scan demo_target
-if ($LASTEXITCODE) { throw "scan failed" }
+Write-Host "=== 5. Creating default admin user (admin / Admin@1234) ===" -ForegroundColor Cyan
+python -m mox create-admin --username admin --password "Admin@1234"
 
-& $py -m mox demo-attestations
-if ($LASTEXITCODE) { throw "demo-attestations failed" }
-
-Write-Host "Demo reset. Sign in as admin / DemoPass123! - start the recording from Discover."
+Write-Host "`n=== MOX Ready! Starting Local Air-Gapped Server on http://127.0.0.1:8000 ===" -ForegroundColor Green
+python -m mox serve --port 8000

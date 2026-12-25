@@ -4,6 +4,7 @@ Every function returns its components, not just a total, so the UI can print the
 """
 import math
 import re
+from datetime import datetime, timedelta, timezone
 
 from .correlate import _meta
 from .nist import cite, identified
@@ -25,7 +26,10 @@ SIG_ALGS = {"DSA", "ECDSA", "EdDSA"}
 KEX_ALGS = {"DH", "ECDH", "X25519", "X25519MLKEM768"}
 
 _LOW_VALUE = {"test", "tests", "log", "logs", "tmp"}
-_HIGH_VALUE = {"auth", "token", "citizen", "payments"}
+_HIGH_VALUE = {"auth", "token", "citizen", "payments", "aadhaar", "upi", "pan", "kyc", "vault", "npci"}
+
+# Enterprise SLA remediation timelines (days) per risk tier
+SLA_DAYS = {"Critical": 15, "High": 30, "Medium": 90, "Low": 180}
 
 
 def _tokens(path: str) -> set[str]:
@@ -214,6 +218,19 @@ def migration_years(c: int) -> int:
     return math.ceil(c / 2)
 
 
+def _action_summary(final_tier: str, r: dict, mosca: dict, c: dict, asset_threats: list[str]) -> str:
+    """One-sentence executive takeaway explaining urgency, Mosca timeline, and migration effort."""
+    sla = SLA_DAYS[final_tier]
+    if "classical" in asset_threats:
+        return f"Immediate classical weakness ({r['status']}): remediate within {sla} days ({c['basis']})."
+    if r["quantum"] == "shor" and mosca["applies"] and (mosca["exposure"] or 0) > 0:
+        return (f"Urgent PQC migration ({final_tier}, SLA {sla}d): data shelf-life + migration ({mosca['x']}+{mosca['y']}y) "
+                f"exceeds {mosca['z']}y quantum horizon by {mosca['exposure']}y.")
+    if r["quantum"] == "shor":
+        return f"Quantum-vulnerable ({final_tier}, SLA {sla}d): schedule PQC upgrade ({c['basis']}, CMCS {c['score']}/10)."
+    return f"Monitor ({final_tier}, review in {sla}d): approved today ({r['status']}); re-verify on next scan."
+
+
 def score_asset(asset: dict, settings: dict | None = None, override: dict | None = None) -> dict:
     st, ov = {**DEFAULTS, **(settings or {})}, override or {}
     files = [f["file"].split("!")[-1] for f in asset["findings"]]
@@ -239,8 +256,14 @@ def score_asset(asset: dict, settings: dict | None = None, override: dict | None
     prio_override = ov.get("priority")
     prio_map = {"P1": "Critical", "P2": "High", "P3": "Medium", "P4": "Low"}
     final_tier = prio_map.get(prio_override, calculated_tier) if prio_override else calculated_tier
+    asset_threats = threats(asset)
+    sla_days = SLA_DAYS[final_tier]
+    target_deadline = (datetime.now(timezone.utc) + timedelta(days=sla_days)).strftime("%Y-%m-%d")
 
     return {"score": r["score"], "tier": final_tier,
+            "sla_days": sla_days,
+            "target_deadline": target_deadline,
+            "action_summary": _action_summary(final_tier, r, mosca, c, asset_threats),
             "priority_override": prio_override,
             "owner": ov.get("owner"),
             "status": ov.get("status"),
@@ -249,7 +272,7 @@ def score_asset(asset: dict, settings: dict | None = None, override: dict | None
             "breakdown": {"terms": r["terms"], "exact": r["exact"], "base_status": r["status"],
                           "quantum": r["quantum"], "quantum_vulnerable": r["quantum"] == "shor",
                           "evidence": r["evidence"], "evidence_label": EVIDENCE_LABEL[r["evidence"]],
-                          "confidence": r["confidence"], "criticality": crit, "threats": threats(asset),
+                          "confidence": r["confidence"], "criticality": crit, "threats": asset_threats,
                           "purposes": [{"file": f["file"], "line": f["line"], "purpose": p, "evidence": why}
                                        for f in asset["findings"] if f["algorithm"] in ("RSA", "DH")
                                        and _meta(f).get("kind") != "cipher" for p, why in [purpose(f)]],

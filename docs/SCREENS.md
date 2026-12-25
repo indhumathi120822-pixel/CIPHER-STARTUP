@@ -2,7 +2,7 @@
 
 Each screen answers one question (docs/JUDGE-AUDIT.md, C6). Anything on a screen that does not serve its
 question moves or goes. The most important number must be findable in under three seconds.
-
+__
 Five primary pages (docs/MOX_V2_BUILD_PLAN.md, D1), plus two secondary pages in the rail footer.
 
 | Screen | Route | Its one question | Most important number |

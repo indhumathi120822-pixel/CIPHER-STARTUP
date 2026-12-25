@@ -46,7 +46,7 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append(Finding(NAME, name, rel, 0, evidence=f"string '{m.group()}'", confidence="low",
+                out.append(Finding(NAME, name, rel, 0, evidence=f"string '{m.group()}'", confidence="medium",
                                    detector="binary-strings",
                                    meta={"kind": "binary-string", "offset": sm.start() + m.start()}))
     return out

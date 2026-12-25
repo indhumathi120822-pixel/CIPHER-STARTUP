@@ -1,9 +1,10 @@
 """Compliance Report. Every statement is derived from the scan record; nothing is hard-coded.
 The PDF is written with the Python standard library only (PDF 1.4, base-14 Helvetica, no embedded fonts)."""
+import hashlib
 import json
 from datetime import datetime, timezone
 
-from . import cbom, coverage
+from . import cbom, coverage, db
 from .nist import cite
 from .score import exposed
 
@@ -64,20 +65,32 @@ def build(conn, scan) -> dict:
         if any(alg in r for r in reps):
             standards += cite(src)
     net = json.loads(scan["net"] or "null") if "net" in scan.keys() else None
-    return {"generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            "target": scan["target"].replace("\\", "/").split("/")[-1],
-            "scan": {"id": scan["id"], "files": scan["files_scanned"], "findings": scan["findings_count"],
-                     "seconds": scan["seconds"], "started_at": scan["started_at"]},
-            "counts": {"assets": len(assets), "quantum_vulnerable": len(qv),
-                       "hndl": sum(1 for a in qv if exposed(a, "hndl")),
-                       "undetermined": sum(1 for a in qv if "undetermined" in a["breakdown"]["threats"]),
-                       "fixes_cleared": fixes["cleared"], "fixes_not_in_effect": fixes["not-in-effect"],
-                       "unverified_accepts": sum(1 for a in assets if a["verdict"] == "ACCEPT" and a.get("verify_first"))},
-            "planes": [list(PLANES[p]) for p in ran], "planes_not_run": [PLANES[p][0] for p in PLANES if p not in hit],
-            "network": network_statement(net, scan["probe"], scan["probe_error"]), "coverage_warning": cov_warning,
-            "standards": list(dict.fromkeys(standards)), "tiers": tiers, "verdicts": verdicts,
-            "findings": [{"label": a["label"], "algorithm": _alg(a), "location": _loc(a), "tier": a["tier"], "score": a["score"],
-                          "verdict": a["verdict"], "confidence": a["breakdown"]["confidence"], "wave": a["wave"]} for a in assets]}
+    proj = db.get_project(conn, scan["project_id"]) if "project_id" in scan.keys() else None
+    project_info = {
+        "name": proj["name"] if proj else "Default project",
+        "sector": (proj.get("sector") or "unspecified").upper() if proj else "UNSPECIFIED",
+        "owner": proj.get("owner") if proj else None,
+    }
+    report = {
+        "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "project": project_info,
+        "target": scan["target"].replace("\\", "/").split("/")[-1],
+        "scan": {"id": scan["id"], "files": scan["files_scanned"], "findings": scan["findings_count"],
+                 "seconds": scan["seconds"], "started_at": scan["started_at"]},
+        "counts": {"assets": len(assets), "quantum_vulnerable": len(qv),
+                   "hndl": sum(1 for a in qv if exposed(a, "hndl")),
+                   "undetermined": sum(1 for a in qv if "undetermined" in a["breakdown"]["threats"]),
+                   "fixes_cleared": fixes["cleared"], "fixes_not_in_effect": fixes["not-in-effect"],
+                   "unverified_accepts": sum(1 for a in assets if a["verdict"] == "ACCEPT" and a.get("verify_first"))},
+        "planes": [list(PLANES[p]) for p in ran], "planes_not_run": [PLANES[p][0] for p in PLANES if p not in hit],
+        "network": network_statement(net, scan["probe"], scan["probe_error"]), "coverage_warning": cov_warning,
+        "standards": list(dict.fromkeys(standards)), "tiers": tiers, "verdicts": verdicts,
+        "findings": [{"label": a["label"], "algorithm": _alg(a), "location": _loc(a), "tier": a["tier"], "score": a["score"],
+                      "verdict": a["verdict"], "confidence": a["breakdown"]["confidence"], "wave": a["wave"]} for a in assets],
+    }
+    canon = json.dumps({k: v for k, v in report.items() if k != "generated"}, sort_keys=True, separators=(",", ":")).encode()
+    report["integrity_sha256"] = hashlib.sha256(canon).hexdigest()
+    return report
 
 
 def with_text(d: dict) -> dict:
@@ -235,9 +248,14 @@ class _Doc:
 
 def render_pdf(d: dict) -> bytes:
     c, v = d["counts"], d["verdicts"]
+    proj = d.get("project") or {}
     doc = _Doc()
     doc.para("Quantum-Readiness Compliance Report", 22, True, gap=2)
-    doc.para(f"Target: {d['target']}  |  Scan #{d['scan']['id']}  |  Generated {d['generated']}", 10, rgb=MUTED)
+    doc.para(f"Target: {d['target']}  |  Scan #{d['scan']['id']}  |  Generated {d['generated']}", 10, rgb=MUTED, gap=1)
+    proj_line = f"Project: {proj.get('name', 'Default project')}  |  Sector: {proj.get('sector', 'UNSPECIFIED')}"
+    if proj.get("owner"):
+        proj_line += f"  |  Owner: {proj['owner']}"
+    doc.para(proj_line, 9.5, rgb=MUTED)
     doc.rule(doc.y, 1.2, INK)
     doc.heading("1. Auditor's Declaration")
     doc.para("[Placeholder - to be completed by the certifying auditor: name, organisation, accreditation number, date, "
@@ -271,4 +289,7 @@ def render_pdf(d: dict) -> bytes:
     doc.para(f"Fixes verified cleared by re-scan against this scan: {c['fixes_cleared']}", gap=0)
     if c["fixes_not_in_effect"]:
         doc.para(f"Fixes applied but not fully in effect: {c['fixes_not_in_effect']} (not counted as cleared)", gap=0)
+    if d.get("integrity_sha256"):
+        doc.y -= 6
+        doc.para(f"Report Integrity SHA-256: {d['integrity_sha256']}", 8.5, rgb=MUTED, gap=0)
     return doc.render("MOX Compliance Report")

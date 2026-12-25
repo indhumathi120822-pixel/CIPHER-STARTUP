@@ -1,25 +1,41 @@
-"""FastAPI app: /api/* (SPEC section 13) + serves web/dist. Offline; no outbound calls."""
+"""FastAPI app: /api/* (100% On-Premise Offline Engine) + serves web/dist frontend."""
 import json
-from pathlib import Path
+import shutil
 import sqlite3
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import attest, auth, browse, cbom, coverage, db, extract, gitsource, jobs, netguard, nist, projects, report, scanner, source
-from .fixers import flow
-from .analyze import analyze, assign_priority, PRIORITY_ORDER
+from . import (
+    attest,
+    auth,
+    browse,
+    cbom,
+    coverage,
+    db,
+    extract,
+    gitsource,
+    jobs,
+    netguard,
+    nist,
+    projects,
+    report,
+    scanner,
+    source,
+)
+from .analyze import PRIORITY_ORDER, analyze, assign_priority, summarize_assets
 from .db import ROOT
+from .fixers import flow
 from .score import DEFAULTS, exposed
 
 DIST = ROOT / "web" / "dist"
 
 
 def _conn():
-    # FastAPI enters and exits a sync generator dependency in separate threadpool calls, so close() can run on
-    # another thread; a same-thread-only connection then raised ProgrammingError and turned the response into a 500.
     conn = db.connect(check_same_thread=False)
     try:
         yield conn
@@ -28,7 +44,6 @@ def _conn():
 
 
 def _user(request: Request = None):
-    # Single-user local offline tool: fixed local analyst user
     return {"sub": "local-analyst", "role": "admin"}
 
 
@@ -54,7 +69,7 @@ class StartReq(BaseModel):
     system_type: str | None = None
     criticality: int | None = None
     shelf_life_years: int | None = None
-    source: str = "folder"  # "folder" | "git" | "tls"
+    source: str = "folder"
     git_remote: str | None = None
     git_authorized: bool = False
 
@@ -127,49 +142,66 @@ def _latest(conn, scan_id: int | None = None):
     return conn.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 1").fetchone()
 
 
-def _reanalyze(conn, scan_id):
+def _reanalyze(conn, scan_id: int):
     analyze(scan_id, conn, _settings(conn), _overrides(conn))
 
 
-def _asset(conn, row, full=False) -> dict:
+def _asset(conn, row, full: bool = False) -> dict:
     d = json.loads(row["data"])
     d["id"] = row["id"]
-    if not d.get("priority"):  # scans stored before priority existed: compute on read
+    if not d.get("priority"):
         assign_priority(d)
     d.pop("finding_ids", None)
     d.pop("hybrid_finding_ids", None)
     locs = d.get("locations") or []
-    # "Open fix" is offered only where a fixer actually produces a patch for the file as it is now.
+
     ok = flow.fixable(conn, [l["finding_id"] for l in locs if l["plane"] in ("code", "configs")])
     d["fix_finding"] = next((l["finding_id"] for l in locs if l["finding_id"] in ok), None)
-    # One real file:line for the queue/matrix row (Quantum Risk list); None when the location has no line.
+
     loc0 = locs[0] if locs else None
-    d["primary_location"] = (f"{loc0['file']}:{loc0['line']}" if loc0 and loc0.get("line") else loc0["file"] if loc0 else None)
+    d["primary_location"] = (
+        f"{loc0['file']}:{loc0['line']}"
+        if loc0 and loc0.get("line")
+        else loc0["file"] if loc0 else None
+    )
     d["locations_count"] = len(locs)
     d["findings_count"] = len(locs)
-    if "priority" not in d:
-        assign_priority(d)
+    d.setdefault("is_pqc", False)
+    d.setdefault("has_legacy_downgrade", False)
+    d.setdefault("has_static_rsa_kex", False)
+
     if full:
         for l in locs:
             l["fixable"] = l["finding_id"] in ok
-        d["findings"] = [dict(r) for r in conn.execute(
-            "SELECT f.* FROM findings f JOIN asset_locations l ON l.finding_id=f.id"
-            " WHERE l.asset_id=? ORDER BY f.file,f.line", (row["id"],))]
+        d["findings"] = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT f.* FROM findings f JOIN asset_locations l ON l.finding_id=f.id"
+                " WHERE l.asset_id=? ORDER BY f.file,f.line",
+                (row["id"],),
+            )
+        ]
     else:
         d.pop("locations", None)
         d.pop("findings", None)
-        d["planes"] = sorted({l["plane"] for l in locs})  # plane tag on every queue row
+        d["planes"] = sorted({l["plane"] for l in locs})
         d["files"] = sorted({l["file"] for l in locs})
     return d
 
 
-def _assets(conn, scan_id):
+def _assets(conn, scan_id: int) -> list[dict]:
     rows = conn.execute("SELECT * FROM assets WHERE scan_id=?", (scan_id,)).fetchall()
-    return sorted((_asset(conn, r) for r in rows), key=lambda a: -a["score"])
+    return sorted(
+        (_asset(conn, r) for r in rows),
+        key=lambda a: (
+            -a.get("score", 0),
+            PRIORITY_ORDER.get(a.get("priority", "P4"), 9),
+            a.get("label", ""),
+        ),
+    )
 
 
-def _verdict_detail(assets) -> dict:
-    """What each verdict holds, for the dashboard's "is anything on fire?" (docs/SCREENS.md). All from the scan."""
+def _verdict_detail(assets: list[dict]) -> dict:
     by = {v: [a for a in assets if a["verdict"] == v] for v in ("MIGRATE", "CONTAIN", "ACCEPT")}
     wave1 = sorted((a for a in by["MIGRATE"] + by["CONTAIN"] if a["wave"] == 1), key=lambda a: -a["score"])
     contain = {}
@@ -177,21 +209,32 @@ def _verdict_detail(assets) -> dict:
         k = a["breakdown"]["cmcs"]["basis"]
         contain[k] = contain.get(k, 0) + 1
     top = wave1[0] if wave1 else None
-    return {"wave1": len(wave1),
-            "most_urgent": top and {"id": top["id"], "label": top["label"], "tier": top["tier"], "score": top["score"],
-                                    "why": top["wave_reason"].split(". ")[0]},
-            "migrate": {"wave1": sum(1 for a in by["MIGRATE"] if a["wave"] == 1),
-                        "auto_fix": sum(1 for a in by["MIGRATE"] if a.get("fix_finding"))},
-            "contain": sorted(contain.items(), key=lambda kv: -kv[1]),
-            "accept": {"unverified": sum(1 for a in by["ACCEPT"] if a.get("verify_first"))}}
+    return {
+        "wave1": len(wave1),
+        "most_urgent": top
+        and {
+            "id": top["id"],
+            "label": top["label"],
+            "tier": top["tier"],
+            "score": top["score"],
+            "why": top["wave_reason"].split(". ")[0],
+        },
+        "migrate": {
+            "wave1": sum(1 for a in by["MIGRATE"] if a["wave"] == 1),
+            "auto_fix": sum(1 for a in by["MIGRATE"] if a.get("fix_finding")),
+        },
+        "contain": sorted(contain.items(), key=lambda kv: -kv[1]),
+        "accept": {"unverified": sum(1 for a in by["ACCEPT"] if a.get("verify_first"))},
+    }
 
 
-def _summary(conn, scan, assets) -> dict:
+def _summary(conn, scan, assets: list[dict]) -> dict:
     qv = [a for a in assets if a["breakdown"]["quantum_vulnerable"]]
     hndl = [a for a in qv if exposed(a, "hndl")]
     verdicts = {"MIGRATE": 0, "CONTAIN": 0, "ACCEPT": 0}
     for a in assets:
         verdicts[a["verdict"]] += 1
+
     planes = json.loads(scan["planes_hit"])
     ran = coverage.ran(scan)
     project_id = scan["project_id"] if "project_id" in scan.keys() else None
@@ -200,29 +243,66 @@ def _summary(conn, scan, assets) -> dict:
         p_row = conn.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
         if p_row:
             project_name = p_row["name"]
-    return {"scan": {k: scan[k] for k in ("id", "target", "started_at", "seconds", "files_scanned",
-                                          "findings_count")} | {"planes": planes,
-                                                                "net": json.loads(scan["net"] or "null"),
-                                                                "project_id": project_id,
-                                                                "project_name": project_name},
-            "coverage": {"ran": ran, "off": coverage.off(scan), "delta": (d := coverage.delta(conn, scan)),
-                         "warning": coverage.warning(d)},
-            "kpi": {"files": scan["files_scanned"], "planes": len(ran), "seconds": scan["seconds"],
-                    "assets": len(assets), "hndl": len(hndl), "quantum_vulnerable": len(qv),
-                    "forgery": sum(1 for a in qv if exposed(a, "forgery")),
-                    "undetermined": sum(1 for a in qv if "undetermined" in a["breakdown"].get("threats", [])),
-                    "readiness": attest.readiness({"total": len(assets), "hndl_exposed": len(hndl),
-                                                   "quantum_vulnerable": len(qv)},
-                                                  {"migrate": verdicts["MIGRATE"]}, len(ran)),
-                    "safe": len(assets) - len(qv), "hybrid": sum(1 for a in assets if a["hybrid"])},
-            "by_type": cbom.type_counts(conn, scan["id"]),
-            "verdicts": verdicts,
-            "verdict_detail": _verdict_detail(assets),
-            "stages": json.loads(scan["stages"] or "[]"),
-            "field": [{"id": a["id"], "label": a["label"], "exposure": a["breakdown"]["mosca"]["exposure"],
-                       "criticality": a["breakdown"]["criticality"], "tier": a["tier"], "score": a["score"]}
-                      for a in assets if a["breakdown"]["mosca"]["exposure"] is not None],
-            "unplotted": sum(1 for a in assets if a["breakdown"]["mosca"]["exposure"] is None)}
+
+    analytics = summarize_assets(assets)
+    delta = coverage.delta(conn, scan)
+
+    return {
+        "scan": {
+            k: scan[k]
+            for k in ("id", "target", "started_at", "seconds", "files_scanned", "findings_count")
+        }
+        | {
+            "planes": planes,
+            "net": json.loads(scan["net"] or "null"),
+            "project_id": project_id,
+            "project_name": project_name,
+            "deployment": "on-premise",
+        },
+        "coverage": {
+            "ran": ran,
+            "off": coverage.off(scan),
+            "delta": delta,
+            "warning": coverage.warning(delta),
+        },
+        "kpi": {
+            "files": scan["files_scanned"],
+            "planes": len(ran),
+            "seconds": scan["seconds"],
+            "assets": len(assets),
+            "hndl": len(hndl),
+            "quantum_vulnerable": len(qv),
+            "forgery": sum(1 for a in qv if exposed(a, "forgery")),
+            "undetermined": sum(1 for a in qv if "undetermined" in a["breakdown"].get("threats", [])),
+            "readiness": attest.readiness(
+                {"total": len(assets), "hndl_exposed": len(hndl), "quantum_vulnerable": len(qv)},
+                {"migrate": verdicts["MIGRATE"]},
+                len(ran),
+            ),
+            "safe": len(assets) - len(qv),
+            "hybrid": sum(1 for a in assets if a["hybrid"]),
+            "pqc_safe": analytics["pqc_safe_assets"],
+        },
+        "analytics": analytics,
+        "by_type": cbom.type_counts(conn, scan["id"]),
+        "verdicts": verdicts,
+        "verdict_detail": _verdict_detail(assets),
+        "stages": json.loads(scan["stages"] or "[]"),
+        "field": [
+            {
+                "id": a["id"],
+                "label": a["label"],
+                "exposure": a["breakdown"]["mosca"]["exposure"],
+                "criticality": a["breakdown"]["criticality"],
+                "tier": a["tier"],
+                "priority": a.get("priority", "P4"),
+                "score": a["score"],
+            }
+            for a in assets
+            if a["breakdown"]["mosca"]["exposure"] is not None
+        ],
+        "unplotted": sum(1 for a in assets if a["breakdown"]["mosca"]["exposure"] is None),
+    }
 
 
 def create_app() -> FastAPI:
@@ -230,8 +310,47 @@ def create_app() -> FastAPI:
     db.ensure_default_project(conn)
     conn.close()
     attest.operator_key()
-    netguard.install()  # count every socket connect this server makes; shown in the top bar
-    app = FastAPI(title="MOX", docs_url=None, redoc_url=None, openapi_url=None)
+    netguard.install()
+
+    app = FastAPI(title="MOX On-Premise PQC Scanner", docs_url=None, redoc_url=None, openapi_url=None)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def on_premise_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Deployment-Mode"] = "on-premise-offline"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            "font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*;"
+        )
+        return response
+
+    @app.get("/api/health")
+    def health_check():
+        return {
+            "status": "ok",
+            "deployment": "on-premise",
+            "cloud_connected": False,
+            "netguard": netguard.counts(),
+        }
 
     @app.post("/api/auth/login")
     def login(body: Login, response: Response, conn: sqlite3.Connection = Depends(_conn)):
@@ -261,7 +380,7 @@ def create_app() -> FastAPI:
         target = body.path or str(ROOT / "demo_target")
         try:
             s = scanner.scan(target, probe=body.probe, conn=conn, settings=_settings(conn), overrides=_overrides(conn))
-        except FileNotFoundError as e:
+        except (FileNotFoundError, PermissionError) as e:
             raise HTTPException(400, str(e))
         auth.audit(conn, u["sub"], "scan", f"{target} -> {s['findings']} findings, {s['assets']} assets")
         return s
@@ -334,36 +453,52 @@ def create_app() -> FastAPI:
             if p_row:
                 project_id = p_row["id"]
             else:
-                p = projects.create(conn, body.project_name.strip(),
-                                    _normalize_sector(body.sector),
-                                    body.system_type or "mixed",
-                                    _normalize_criticality(body.criticality),
-                                    _normalize_shelf_life(body.shelf_life_years),
-                                    source_kind=body.source)
+                p = projects.create(
+                    conn,
+                    body.project_name.strip(),
+                    _normalize_sector(body.sector),
+                    body.system_type or "mixed",
+                    _normalize_criticality(body.criticality),
+                    _normalize_shelf_life(body.shelf_life_years),
+                    source_kind=body.source,
+                )
                 project_id = p["id"]
         if not project_id:
             project_id = db.ensure_default_project(conn)
         try:
-            return jobs.start(resolved.path, u["sub"], _settings(conn), _overrides(conn), body.planes, body.probe,
-                              body.probes, body.tls_authorized, project_id, cleanup=resolved.cleanup,
-                              source_meta=resolved.meta)
+            return jobs.start(
+                resolved.path,
+                u["sub"],
+                _settings(conn),
+                _overrides(conn),
+                body.planes,
+                body.probe,
+                body.probes,
+                body.tls_authorized,
+                project_id,
+                cleanup=resolved.cleanup,
+                source_meta=resolved.meta,
+            )
         except jobs.JobError as e:
             resolved.cleanup()
             raise HTTPException(e.status, str(e))
 
     @app.post("/api/scans/upload")
-    async def scan_upload(kind: str = Form("archive", alias="source"), planes: str = Form(""), probes: str = Form(""),
-                          tls_authorized: bool = Form(False), project_id: int | None = Form(None),
-                          project_name: str | None = Form(None),
-                          sector: str | None = Form(None),
-                          system_type: str | None = Form(None),
-                          criticality: int | None = Form(None),
-                          shelf_life_years: int | None = Form(None),
-                          files: list[UploadFile] = File(...), u=Depends(_user),
-                          conn: sqlite3.Connection = Depends(_conn)):
-        """Archive / container image / artefacts (D1): the upload is placed or safely extracted into a
-        fresh per-scan temp directory, then scanned exactly like a local folder (mox/source.py)."""
-        # "zip"/"upload" are auto-detected in source.from_upload: one archive, one image .tar, or many loose files
+    async def scan_upload(
+        kind: str = Form("archive", alias="source"),
+        planes: str = Form(""),
+        probes: str = Form(""),
+        tls_authorized: bool = Form(False),
+        project_id: int | None = Form(None),
+        project_name: str | None = Form(None),
+        sector: str | None = Form(None),
+        system_type: str | None = Form(None),
+        criticality: int | None = Form(None),
+        shelf_life_years: int | None = Form(None),
+        files: list[UploadFile] = File(...),
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         try:
             payload = [(f.filename or "upload", await f.read()) for f in files]
             resolved = source.from_upload(kind, payload)
@@ -381,28 +516,43 @@ def create_app() -> FastAPI:
             if p_row:
                 project_id = p_row["id"]
             else:
-                p = projects.create(conn, proj_name,
-                                    _normalize_sector(sector),
-                                    system_type or "mixed",
-                                    _normalize_criticality(criticality),
-                                    _normalize_shelf_life(shelf_life_years),
-                                    source_kind=kind)
+                p = projects.create(
+                    conn,
+                    proj_name,
+                    _normalize_sector(sector),
+                    system_type or "mixed",
+                    _normalize_criticality(criticality),
+                    _normalize_shelf_life(shelf_life_years),
+                    source_kind=kind,
+                )
                 project_id = p["id"]
         if not project_id:
             project_id = db.ensure_default_project(conn)
         try:
-            return jobs.start(resolved.path, u["sub"], _settings(conn), _overrides(conn), plane_list, None,
-                              probe_list, tls_authorized, project_id, cleanup=resolved.cleanup,
-                              source_meta=resolved.meta)
-
+            return jobs.start(
+                resolved.path,
+                u["sub"],
+                _settings(conn),
+                _overrides(conn),
+                plane_list,
+                None,
+                probe_list,
+                tls_authorized,
+                project_id,
+                cleanup=resolved.cleanup,
+                source_meta=resolved.meta,
+            )
         except jobs.JobError as e:
             resolved.cleanup()
             raise HTTPException(e.status, str(e))
 
     @app.get("/api/projects/meta")
     def projects_meta(u=Depends(_user)):
-        return {"sectors": projects.SECTOR_LABEL, "criticality": projects.CRITICALITY_MEANING,
-                "shelf_life_presets": projects.SHELF_LIFE_PRESETS}
+        return {
+            "sectors": projects.SECTOR_LABEL,
+            "criticality": projects.CRITICALITY_MEANING,
+            "shelf_life_presets": projects.SHELF_LIFE_PRESETS,
+        }
 
     @app.get("/api/projects")
     def projects_list(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
@@ -411,19 +561,37 @@ def create_app() -> FastAPI:
     @app.post("/api/projects")
     def projects_create(body: ProjectReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         try:
-            p = projects.create(conn, body.name, body.sector, body.system_type, body.criticality,
-                                body.shelf_life_years, source_kind="folder")
+            p = projects.create(
+                conn,
+                body.name,
+                body.sector,
+                body.system_type,
+                body.criticality,
+                body.shelf_life_years,
+                source_kind="folder",
+            )
         except ValueError as e:
             raise HTTPException(422, str(e))
         auth.audit(conn, u["sub"], "project-create", p["name"])
         return p
 
     @app.put("/api/projects/{project_id}")
-    def projects_update(project_id: int, body: ProjectUpdateReq, u=Depends(_user),
-                        conn: sqlite3.Connection = Depends(_conn)):
+    def projects_update(
+        project_id: int,
+        body: ProjectUpdateReq,
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         try:
-            p = projects.update(conn, project_id, body.name, body.sector, body.system_type,
-                                body.criticality, body.shelf_life_years)
+            p = projects.update(
+                conn,
+                project_id,
+                body.name,
+                body.sector,
+                body.system_type,
+                body.criticality,
+                body.shelf_life_years,
+            )
         except KeyError:
             raise HTTPException(404, "project not found")
         except ValueError as e:
@@ -435,12 +603,15 @@ def create_app() -> FastAPI:
     def scan_events(job_id: int, request: Request, u=Depends(_user)):
         after = request.headers.get("last-event-id", "0")
         try:
-            jobs.status(job_id)  # 404 now, not inside the stream
+            jobs.status(job_id)
         except jobs.JobError as e:
             raise HTTPException(e.status, str(e))
         body = jobs.stream(job_id, int(after) if after.isdigit() else 0)
-        return StreamingResponse(body, media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        return StreamingResponse(
+            body,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/netstat")
     def netstat(u=Depends(_user)):
@@ -459,20 +630,28 @@ def create_app() -> FastAPI:
         if not scan:
             return {"scan": None}
         return _summary(conn, scan, _assets(conn, scan["id"]))
-
     @app.get("/api/scans/compare")
-    def scan_compare(scan_id: int, compare_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def scan_compare(
+        scan_id: int,
+        compare_id: int | None = None,
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         curr_scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
         if not curr_scan:
             raise HTTPException(404, "scan not found")
         if compare_id is not None:
             prev_scan = conn.execute("SELECT * FROM scans WHERE id=?", (compare_id,)).fetchone()
         else:
-            prev_scan = conn.execute("SELECT * FROM scans WHERE project_id=? AND id < ? ORDER BY id DESC LIMIT 1",
-                                     (curr_scan["project_id"], scan_id)).fetchone()
+            prev_scan = conn.execute(
+                "SELECT * FROM scans WHERE project_id=? AND id < ? ORDER BY id DESC LIMIT 1",
+                (curr_scan["project_id"], scan_id),
+            ).fetchone()
             if not prev_scan:
-                prev_scan = conn.execute("SELECT * FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
-                                         (scan_id,)).fetchone()
+                prev_scan = conn.execute(
+                    "SELECT * FROM scans WHERE id < ? ORDER BY id DESC LIMIT 1",
+                    (scan_id,),
+                ).fetchone()
         curr_assets = _assets(conn, curr_scan["id"])
         if not prev_scan:
             return {
@@ -495,7 +674,12 @@ def create_app() -> FastAPI:
         for k, ca in curr_map.items():
             if k in prev_map:
                 pa = prev_map[k]
-                if ca["score"] != pa["score"] or ca["tier"] != pa["tier"] or ca["verdict"] != pa["verdict"]:
+                if (
+                    ca["score"] != pa["score"]
+                    or ca["tier"] != pa["tier"]
+                    or ca["verdict"] != pa["verdict"]
+                    or ca.get("priority") != pa.get("priority")
+                ):
                     changed_assets.append({
                         "asset": ca,
                         "prev_score": pa["score"],
@@ -504,6 +688,8 @@ def create_app() -> FastAPI:
                         "curr_tier": ca["tier"],
                         "prev_verdict": pa["verdict"],
                         "curr_verdict": ca["verdict"],
+                        "prev_priority": pa.get("priority"),
+                        "curr_priority": ca.get("priority"),
                     })
                 else:
                     unchanged_count += 1
@@ -529,10 +715,8 @@ def create_app() -> FastAPI:
         scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
         if not scan:
             raise HTTPException(404, "scan not found")
-        finding_rows = conn.execute("SELECT id FROM findings WHERE scan_id=?", (scan_id,)).fetchall()
-        finding_ids = [r["id"] for r in finding_rows]
-        asset_rows = conn.execute("SELECT id FROM assets WHERE scan_id=?", (scan_id,)).fetchall()
-        asset_ids = [r["id"] for r in asset_rows]
+        finding_ids = [r["id"] for r in conn.execute("SELECT id FROM findings WHERE scan_id=?", (scan_id,))]
+        asset_ids = [r["id"] for r in conn.execute("SELECT id FROM assets WHERE scan_id=?", (scan_id,))]
 
         if finding_ids:
             conn.executemany("DELETE FROM fixes WHERE finding_id=?", [(fid,) for fid in finding_ids])
@@ -548,7 +732,6 @@ def create_app() -> FastAPI:
         conn.commit()
         cache_dir = db.data_dir() / "scan_cache" / str(scan_id)
         if cache_dir.exists():
-            import shutil
             shutil.rmtree(cache_dir, ignore_errors=True)
         auth.audit(conn, u["sub"], "scan-delete", f"Deleted scan #{scan_id} ({scan['target']})")
         return {"ok": True, "id": scan_id}
@@ -584,15 +767,25 @@ def create_app() -> FastAPI:
         new_status = body.status if body.status is not None else (existing["status"] if existing else None)
         new_notes = body.notes if body.notes is not None else (existing["notes"] if existing else None)
 
-        conn.execute("""
+        conn.execute(
+            """
             INSERT OR REPLACE INTO overrides(asset_key, x, criticality, priority, owner, status, notes)
             VALUES(?, ?, ?, ?, ?, ?, ?)
-        """, (key, new_x, new_crit, new_prio, new_owner, new_status, new_notes))
+            """,
+            (key, new_x, new_crit, new_prio, new_owner, new_status, new_notes),
+        )
         conn.commit()
         _reanalyze(conn, row["scan_id"])
-        auth.audit(conn, u["sub"], "override", f"{row['label']} priority={new_prio} owner={new_owner} status={new_status} x={new_x} crit={new_crit}")
-        new = next(r for r in conn.execute("SELECT * FROM assets WHERE scan_id=?", (row["scan_id"],))
-                   if json.loads(r["data"])["key"] == key)
+        auth.audit(
+            conn,
+            u["sub"],
+            "override",
+            f"{row['label']} priority={new_prio} owner={new_owner} status={new_status} x={new_x} crit={new_crit}",
+        )
+        new = next(
+            r for r in conn.execute("SELECT * FROM assets WHERE scan_id=?", (row["scan_id"],))
+            if json.loads(r["data"])["key"] == key
+        )
         return _asset(conn, new, full=True)
 
     @app.delete("/api/assets/{asset_id}/override")
@@ -605,8 +798,10 @@ def create_app() -> FastAPI:
         conn.commit()
         _reanalyze(conn, row["scan_id"])
         auth.audit(conn, u["sub"], "override-reset", f"{row['label']}")
-        new = next(r for r in conn.execute("SELECT * FROM assets WHERE scan_id=?", (row["scan_id"],))
-                   if json.loads(r["data"])["key"] == key)
+        new = next(
+            r for r in conn.execute("SELECT * FROM assets WHERE scan_id=?", (row["scan_id"],))
+            if json.loads(r["data"])["key"] == key
+        )
         return _asset(conn, new, full=True)
 
     @app.get("/api/settings")
@@ -618,8 +813,10 @@ def create_app() -> FastAPI:
         if body.threat_horizon is not None:
             if not 1 <= body.threat_horizon <= 40:
                 raise HTTPException(422, "threat_horizon must be 1-40")
-            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('threat_horizon',?)",
-                         (json.dumps(body.threat_horizon),))
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('threat_horizon',?)",
+                (json.dumps(body.threat_horizon),),
+            )
             conn.commit()
             scan = _latest(conn)
             if scan:
@@ -662,20 +859,28 @@ def create_app() -> FastAPI:
         filename = Path(row["file"]).name if row["file"] else "patched-file.txt"
         content = None
         if f:
-            sf = conn.execute("SELECT content FROM scan_files WHERE scan_id=? AND path=?", (f["scan_id"], row["file"])).fetchone()
+            sf = conn.execute(
+                "SELECT content FROM scan_files WHERE scan_id=? AND path=?",
+                (f["scan_id"], row["file"]),
+            ).fetchone()
             if sf and sf["content"] is not None:
                 content = sf["content"]
         if content is None:
             d = json.loads(row["data"] or "{}")
             content = d.get("patched_content") or d.get("new") or d.get("old") or ""
-        return Response(content, media_type="text/plain",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        return Response(
+            content,
+            media_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     def _cbom(conn, scan_id: int | None = None):
         scan = _latest(conn, scan_id)
         if not scan:
             raise HTTPException(404, "no scan yet")
-        fixes_count = conn.execute("SELECT COUNT(*) FROM fixes WHERE status IN ('cleared','still-present','not-in-effect')").fetchone()[0]
+        fixes_count = conn.execute(
+            "SELECT COUNT(*) FROM fixes WHERE status IN ('cleared','still-present','not-in-effect')"
+        ).fetchone()[0]
         overrides_count = conn.execute("SELECT COUNT(*) FROM overrides").fetchone()[0]
         version = 1 + fixes_count + overrides_count
         bom = cbom.build(conn, scan["id"], version)
@@ -684,8 +889,14 @@ def create_app() -> FastAPI:
     @app.get("/api/cbom")
     def cbom_summary(scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         bom, errs = _cbom(conn, scan_id)
-        return {"valid": not errs, "errors": errs, "version": bom["version"], "spec": bom["specVersion"],
-                "components": len(bom["components"]), "bom": bom}
+        return {
+            "valid": not errs,
+            "errors": errs,
+            "version": bom["version"],
+            "spec": bom["specVersion"],
+            "components": len(bom["components"]),
+            "bom": bom,
+        }
 
     @app.get("/api/cbom/download")
     def cbom_download(scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
@@ -693,8 +904,11 @@ def create_app() -> FastAPI:
         if errs:
             raise HTTPException(500, "CBOM failed schema validation")
         auth.audit(conn, u["sub"], "cbom-export", f"v{bom['version']} {len(bom['components'])} components")
-        return Response(json.dumps(bom, indent=2), media_type="application/vnd.cyclonedx+json",
-                        headers={"Content-Disposition": 'attachment; filename="mox-cbom.cdx.json"'})
+        return Response(
+            json.dumps(bom, indent=2),
+            media_type="application/vnd.cyclonedx+json",
+            headers={"Content-Disposition": 'attachment; filename="mox-cbom.cdx.json"'},
+        )
 
     @app.get("/api/roadmap")
     def roadmap(scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
@@ -715,8 +929,11 @@ def create_app() -> FastAPI:
     def report_download(scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         d = _report(conn, scan_id)
         auth.audit(conn, u["sub"], "report-export", f"{d['counts']['assets']} assets")
-        return Response(report.render_pdf(d), media_type="application/pdf",
-                        headers={"Content-Disposition": 'attachment; filename="mox-compliance-report.pdf"'})
+        return Response(
+            report.render_pdf(d),
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="mox-compliance-report.pdf"'},
+        )
 
     def _attest(conn, sector, scan_id: int | None = None):
         scan = _latest(conn, scan_id)
@@ -729,18 +946,39 @@ def create_app() -> FastAPI:
         return scan, att
 
     @app.get("/api/attest")
-    def attest_preview(sector: str = "government", scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def attest_preview(
+        sector: str = "government",
+        scan_id: int | None = None,
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         scan, att = _attest(conn, sector, scan_id)
-        return {"attestation": att, "bytes": len(json.dumps(att, indent=2)), "sectors": attest.SECTORS,
-                "checks": attest.self_check(conn, att, scan["id"])}
+        return {
+            "attestation": att,
+            "bytes": len(json.dumps(att, indent=2)),
+            "sectors": attest.SECTORS,
+            "checks": attest.self_check(conn, att, scan["id"]),
+        }
 
     @app.post("/api/attest/export")
-    def attest_export(body: AttestReq, scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def attest_export(
+        body: AttestReq,
+        scan_id: int | None = None,
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         _, att = _attest(conn, body.sector, scan_id)
-        auth.audit(conn, u["sub"], "attestation-export",
-                   f"{att['sector']} readiness={att['readiness_index']} root={att['cbom_merkle_root'][:12]}")
-        return Response(json.dumps(att, indent=2), media_type="application/json",
-                        headers={"Content-Disposition": 'attachment; filename="mox-attestation.json"'})
+        auth.audit(
+            conn,
+            u["sub"],
+            "attestation-export",
+            f"{att['sector']} readiness={att['readiness_index']} root={att['cbom_merkle_root'][:12]}",
+        )
+        return Response(
+            json.dumps(att, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="mox-attestation.json"'},
+        )
 
     @app.get("/api/sectors")
     def sectors(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
@@ -754,14 +992,16 @@ def create_app() -> FastAPI:
     def scans_history(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}
         source_ref_col = "s.source_ref," if "source_ref" in scan_cols else "NULL AS source_ref,"
-        rows = conn.execute(f"""
+        rows = conn.execute(
+            f"""
             SELECT s.id, s.target, {source_ref_col} s.started_at, s.seconds, s.files_scanned, s.findings_count, s.planes_hit, s.project_id,
                    COALESCE(p.name, 'Default project') AS project_name,
                    p.source_ref AS proj_source_ref
             FROM scans s
             LEFT JOIN projects p ON p.id = s.project_id
             ORDER BY s.id DESC LIMIT 50
-        """).fetchall()
+            """
+        ).fetchall()
         result = []
         for r in rows:
             d = dict(r)
@@ -795,7 +1035,13 @@ def create_app() -> FastAPI:
         return nist.table()
 
     @app.get("/api/file")
-    def file_view(path: str, line: int = 1, scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def file_view(
+        path: str,
+        line: int = 1,
+        scan_id: int | None = None,
+        u=Depends(_user),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         scan = _latest(conn, scan_id)
         if not scan:
             raise HTTPException(404, "no scan yet")
@@ -832,7 +1078,10 @@ def create_app() -> FastAPI:
                     "content": "",
                     "is_binary": True,
                 }
-        row = conn.execute("SELECT content, is_binary FROM scan_files WHERE scan_id=? AND path=?", (scan["id"], path)).fetchone()
+        row = conn.execute(
+            "SELECT content, is_binary FROM scan_files WHERE scan_id=? AND path=?",
+            (scan["id"], path),
+        ).fetchone()
         if row:
             if row["is_binary"]:
                 return {
@@ -858,28 +1107,25 @@ def create_app() -> FastAPI:
         raise HTTPException(404, "file not found")
 
     if DIST.is_dir():
-        app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+        assets_dir = DIST / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
-        @app.get("/{path:path}")
-        def spa(path: str):
-            if path.startswith("api/"):
-                raise HTTPException(404)
-            f = (DIST / path).resolve()
-            if path and f.is_file() and DIST.resolve() in f.parents:
-                return FileResponse(f)
-            return FileResponse(DIST / "index.html")
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(404, "API endpoint not found")
+            candidate = (DIST / full_path).resolve()
+            if full_path and candidate.is_file() and DIST.resolve() in candidate.parents:
+                return FileResponse(candidate)
+            index_file = DIST / "index.html"
+            if index_file.is_file():
+                return FileResponse(index_file)
+            raise HTTPException(404, "Frontend build not found")
 
     return app
+app=create_app()
+def serve(port: int = 8000):
+    import uvicorn
+    uvicorn.run(app, host='127.0.0.1', port=port)
 
-
-app = create_app()
-
-
-def serve(host=None, port=None):
-    import os, uvicorn
-    if port is None:
-        port = int(os.environ.get("PORT", 8000))
-    if host is None:
-        host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
-    print(f"MOX running on http://{'127.0.0.1' if host == '127.0.0.1' else 'localhost'}:{port}  (Ctrl+C to stop)", flush=True)
-    uvicorn.run("mox.api:create_app", factory=True, host=host, port=port, log_level="warning")
