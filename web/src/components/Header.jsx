@@ -1,5 +1,5 @@
 import React from "react";
-import { Settings } from "lucide-react";
+import { Settings, LogOut,Menu} from "lucide-react";
 
 export default function Header({
   scans = [],
@@ -9,9 +9,14 @@ export default function Header({
   onOpenSettings,
   isDemoMode,
   onResetDemo,
+  username,
+  role,
+  onLogout,
+  onOpenMenu,
 }) {
   const formatDate = (isoStr) => {
     if (!isoStr) return "";
+
     try {
       const d = new Date(isoStr);
       return d.toLocaleDateString("en-GB", {
@@ -27,6 +32,17 @@ export default function Header({
 
   return (
     <header>
+      <button
+        className="ib"
+        title="Open Menu"
+        onClick={onOpenMenu}
+        style={{
+          flexShrink: 0,
+          marginRight: "8px"
+        }}
+      >
+        <Menu size={21} />
+      </button>
       <img
         src="/mox-icon.svg"
         alt=""
@@ -34,11 +50,25 @@ export default function Header({
         height="40"
         style={{ borderRadius: "10px", boxShadow: "0 0 0 1px #0EA5C9" }}
       />
-      <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: "4px", height: "40px" }}>
+
+      <div style={{
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "center",
+        gap: "4px",
+        height: "40px"
+      }}>
         <div className="t" style={{ lineHeight: 0, margin: 0 }}>
-          <img src="/mox-wordmark.svg" alt="MOX" height="20" style={{ display: "block" }} />
+          <img
+            src="/mox-wordmark.svg"
+            alt="MOX"
+            height="20"
+            style={{ display: "block" }}
+          />
         </div>
-        <div className="s" style={{ lineHeight: 1.2, margin: 0 }}>Cryptographic discovery &amp; PQC readiness</div>
+        <div className="s" style={{ lineHeight: 1.2, margin: 0 }}>
+          Cryptographic discovery &amp; PQC readiness
+        </div>
       </div>
 
       {scans.length > 0 && (
@@ -50,8 +80,12 @@ export default function Header({
             title="Switch active project scan"
           >
             {scans.map((s) => {
-              const pName = s.project_name || s.target?.split(/[\\/]/).pop() || "Project";
+              const pName =
+                s.project_name ||
+                s.target?.split(/[\\/]/).pop() ||
+                "Project";
               const date = formatDate(s.started_at);
+
               return (
                 <option key={s.id} value={s.id}>
                   {pName} · scan #{s.id} · {date}
@@ -79,12 +113,17 @@ export default function Header({
               alignItems: "center",
               gap: "5px",
             }}
-            title="Active scan is loaded from the deterministic enterprise demo target"
           >
-            <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#38BDF8" }} />
+            <span style={{
+              width: "6px",
+              height: "6px",
+              borderRadius: "50%",
+              background: "#38BDF8"
+            }} />
             Demo Scan
           </span>
         )}
+
         {isDemoMode && onResetDemo && (
           <button
             className="btn"
@@ -102,12 +141,52 @@ export default function Header({
             New Scan
           </button>
         )}
-        <span style={{ fontSize: "12px", color: "#C9D6E3", whiteSpace: "nowrap" }}>
-          Hosted demo · product runs air-gapped on-premise
-        </span>
-        <button className="ib" title="Settings" onClick={onOpenSettings}>
-          <Settings size={17} />
-        </button>
+
+        <div style={{
+          display: "flex",
+          alignItems: "center",
+          gap: "8px",
+          marginLeft: "10px"
+        }}>
+          <div style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            lineHeight: 1.4
+          }}>
+            <span style={{
+              color: "#E2E8F0",
+              fontSize: "12px",
+              fontWeight: 600
+            }}>
+              {username || "User"}
+            </span>
+            <span style={{
+              color: "#94A3B8",
+              fontSize: "10px",
+              textTransform: "capitalize"
+            }}>
+              {role || "user"}
+            </span>
+          </div>
+
+          <button
+            className="ib"
+            title="Settings"
+            onClick={onOpenSettings}
+          >
+            <Settings size={17} />
+          </button>
+
+          <button
+            className="ib"
+            title="Logout"
+            onClick={onLogout}
+            style={{ color: "#FCA5A5" }}
+          >
+            <LogOut size={17} />
+          </button>
+        </div>
       </div>
     </header>
   );

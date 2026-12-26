@@ -5,6 +5,7 @@ import Sidebar from "./components/Sidebar";
 import Splash from "./components/Splash";
 import Toast from "./components/Toast";
 import SettingsModal from "./components/SettingsModal";
+import Login from "./Login";
 
 import Scan from "./pages/Scan";
 import Dashboard from "./pages/Dashboard";
@@ -12,13 +13,16 @@ import CodeEdit from "./pages/CodeEdit";
 import History from "./pages/History";
 import Cbom from "./pages/Cbom";
 import Remediation from "./pages/Remediation";
+import Users from "./pages/Users";
 
 export default function App() {
-  const [splashState, setSplashState] = useState("visible"); // 'visible' | 'fading' | 'hidden'
+  const [authStatus, setAuthStatus] = useState("checking");
+  const [user, setUser] = useState(null);
+  const [authError, setAuthError] = useState("");
+
   const [currentPage, setCurrentPage] = useState("scan");
   const [selectedAssetId, setSelectedAssetId] = useState(null);
 
-  // Global Scans State
   const [scansList, setScansList] = useState([]);
   const [selectedScanId, setSelectedScanId] = useState(null);
   const [latestScan, setLatestScan] = useState(null);
@@ -28,139 +32,277 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
 
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
   const showToast = useCallback((msg) => {
     setToastMessage(msg);
   }, []);
 
   useEffect(() => {
-    if (toastMessage) {
-      const timer = setTimeout(() => {
-        setToastMessage(null);
-      }, 3000);
-      return () => clearTimeout(timer);
-    }
+    if (!toastMessage) return;
+
+    const timer = setTimeout(() => {
+      setToastMessage(null);
+    }, 3000);
+
+    return () => clearTimeout(timer);
   }, [toastMessage]);
 
-  // Load details for a given scan ID
   const loadScanDetails = useCallback(async (scanId) => {
+    if (!scanId) {
+      setLatestScan(null);
+      setAssets([]);
+      setNetstat(null);
+      setSelectedScanId(null);
+      return;
+    }
+
     try {
       const [lat, asts, net] = await Promise.all([
-        api.latest(scanId).catch((err) => { console.warn("Failed to load latest scan:", err); return null; }),
-        api.assets(scanId).catch((err) => { console.warn("Failed to load assets:", err); return []; }),
-        api.netstat().catch((err) => { console.warn("Failed to load netstat:", err); return null; }),
+        api.latest(scanId),
+        api.assets(scanId),
+        api.netstat()
       ]);
+
       setLatestScan(lat);
+
       if (Array.isArray(asts)) {
-        const PRIORITY_ORDER = { P1: 1, P2: 2, P3: 3, P4: 4 };
+        const priorityOrder = {
+          P1: 1,
+          P2: 2,
+          P3: 3,
+          P4: 4
+        };
+
         const sorted = [...asts].sort((a, b) => {
-          const pa = PRIORITY_ORDER[a.priority] || 4;
-          const pb = PRIORITY_ORDER[b.priority] || 4;
+          const pa = priorityOrder[a.priority] || 4;
+          const pb = priorityOrder[b.priority] || 4;
+
           if (pa !== pb) return pa - pb;
+
           return (b.score || 0) - (a.score || 0);
         });
+
         setAssets(sorted);
       }
+
       setNetstat(net);
-      if (scanId) setSelectedScanId(scanId);
+      setSelectedScanId(scanId);
     } catch (err) {
-      console.error("loadScanDetails error:", err);
+      console.error("Failed to load scan details:", err);
+
+      if (err.status === 401) {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+      }
     }
   }, []);
 
-  // Load all scans and select active scan
-  const loadAllScans = useCallback(
-    async (preferredScanId) => {
-      try {
-        const hist = await api.history().catch((err) => { console.warn("Failed to load history:", err); return []; });
-        const scans = Array.isArray(hist) ? hist : [];
-        setScansList(scans);
+  const loadAllScans = useCallback(async (preferredScanId) => {
+    try {
+      const hist = await api.history();
+      const scans = Array.isArray(hist) ? hist : [];
 
-        let activeId = null;
-        if (preferredScanId && scans.some((s) => s.id === preferredScanId)) {
-          activeId = preferredScanId;
-        } else if (selectedScanId && scans.some((s) => s.id === selectedScanId)) {
-          activeId = selectedScanId;
-        } else if (scans.length > 0) {
-          activeId = scans[0].id;
-        }
+      setScansList(scans);
 
-        setSelectedScanId(activeId);
-        await loadScanDetails(activeId);
-        return activeId;
-      } catch (err) {
-        console.error("loadAllScans error:", err);
-        return null;
+      let activeId = null;
+
+      if (
+        preferredScanId &&
+        scans.some((s) => s.id === preferredScanId)
+      ) {
+        activeId = preferredScanId;
+      } else if (
+        selectedScanId &&
+        scans.some((s) => s.id === selectedScanId)
+      ) {
+        activeId = selectedScanId;
+      } else if (scans.length > 0) {
+        activeId = scans[0].id;
       }
-    },
-    [selectedScanId, loadScanDetails]
-  );
 
-  // Switch active scan across all pages
-  const handleSelectScan = useCallback(
-    async (scanId) => {
-      setSelectedScanId(scanId);
-      await loadScanDetails(scanId);
-    },
-    [loadScanDetails]
-  );
+      await loadScanDetails(activeId);
 
-  // Determine initial page from URL
+      return activeId;
+    } catch (err) {
+      console.error("Failed to load scan history:", err);
+
+      if (err.status === 401) {
+        setUser(null);
+        setAuthStatus("unauthenticated");
+      }
+
+      return null;
+    }
+  }, [selectedScanId, loadScanDetails]);
+
+  // Check existing login session.
+  useEffect(() => {
+    let active = true;
+
+    api.me()
+      .then(async (sessionUser) => {
+        if (!active) return;
+
+        setUser(sessionUser);
+
+        await loadAllScans();
+
+        if (active) {
+          setAuthStatus("authenticated");
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+
+        if (err.status === 401) {
+          setUser(null);
+          setAuthStatus("unauthenticated");
+        } else {
+          setAuthError(
+            err.message || "Unable to connect to MOX server."
+          );
+          setAuthStatus("error");
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleLogin = async (username, password) => {
+    const loggedInUser = await api.login(username, password);
+
+    setUser(loggedInUser);
+    setAuthError("");
+    setCurrentPage("scan");
+    setSidebarOpen(true);
+
+    setSelectedScanId(null);
+    setScansList([]);
+    setLatestScan(null);
+    setAssets([]);
+    setNetstat(null);
+
+    setAuthStatus("authenticated");
+
+    await loadAllScans();
+
+    return loggedInUser;
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch (err) {
+      console.error("Logout request failed:", err);
+      showToast("Logout request failed. Please try again.");
+      return;
+    }
+
+    setUser(null);
+    setAuthStatus("unauthenticated");
+
+    setScansList([]);
+    setSelectedScanId(null);
+    setLatestScan(null);
+    setAssets([]);
+    setNetstat(null);
+
+    setShowSettings(false);
+    setCurrentPage("scan");
+    setSidebarOpen(true);
+  };
+
+  const handleSelectScan = useCallback(async (scanId) => {
+    setSelectedScanId(scanId);
+    await loadScanDetails(scanId);
+  }, [loadScanDetails]);
+
   const determinePageFromLocation = useCallback(() => {
-    const hash = window.location.hash.replace("#", "").toLowerCase();
+    const hash = window.location.hash
+      .replace("#", "")
+      .toLowerCase();
+
     const pathname = window.location.pathname.toLowerCase();
 
     if (hash) {
-      if (["scan", "dash", "code", "hist", "cbom", "rem"].includes(hash)) {
+      if (
+        [
+          "scan",
+          "dash",
+          "code",
+          "hist",
+          "cbom",
+          "rem",
+          "users"
+        ].includes(hash)
+      ) {
         return hash;
       }
+
       if (hash === "dashboard") return "dash";
       if (hash === "history" || hash === "reports") return "hist";
       if (hash === "remediation") return "rem";
     }
 
     if (pathname.includes("dash")) return "dash";
-    if (pathname.includes("code") || pathname.includes("fix") || pathname.includes("asset")) return "code";
-    if (pathname.includes("hist") || pathname.includes("report") || pathname.includes("audit")) return "hist";
+    if (
+      pathname.includes("code") ||
+      pathname.includes("fix") ||
+      pathname.includes("asset")
+    ) return "code";
+
+    if (
+      pathname.includes("hist") ||
+      pathname.includes("report") ||
+      pathname.includes("audit")
+    ) return "hist";
+
     if (pathname.includes("cbom")) return "cbom";
-    if (pathname.includes("rem") || pathname.includes("roadmap")) return "rem";
+    if (
+      pathname.includes("rem") ||
+      pathname.includes("roadmap")
+    ) return "rem";
 
     return null;
   }, []);
-
-  // Startup: directly load scans and open app; 4-second splash cycle
   useEffect(() => {
-    const startTime = Date.now();
+    if (authStatus !== "authenticated") return;
 
-    loadAllScans().then((activeId) => {
-      const page = determinePageFromLocation();
-      if (page) {
-        setCurrentPage(page);
-      } else if (activeId) {
-        setCurrentPage("dash");
-      } else {
-        setCurrentPage("scan");
-      }
+    const page = determinePageFromLocation();
 
-      const elapsed = Date.now() - startTime;
-      const remaining = Math.max(0, 4000 - elapsed);
-      setTimeout(() => {
-        setSplashState("fading");
-        setTimeout(() => {
-          setSplashState("hidden");
-        }, 400);
-      }, remaining);
-    });
-  }, [determinePageFromLocation, loadAllScans]);
+    if (page) {
+      setCurrentPage(page);
+    } else if (selectedScanId) {
+      setCurrentPage("dash");
+    } else {
+      setCurrentPage("scan");
+    }
+  }, [
+    authStatus,
+    determinePageFromLocation,
+    selectedScanId
+  ]);
 
-  // Sync hash changes
   useEffect(() => {
+    if (authStatus !== "authenticated") return;
+
     const handleHash = () => {
       const page = determinePageFromLocation();
-      if (page) setCurrentPage(page);
+
+      if (page) {
+        setCurrentPage(page);
+      }
     };
+
     window.addEventListener("hashchange", handleHash);
-    return () => window.removeEventListener("hashchange", handleHash);
-  }, [determinePageFromLocation]);
+
+    return () => {
+      window.removeEventListener("hashchange", handleHash);
+    };
+  }, [authStatus, determinePageFromLocation]);
 
   const handleNavigate = (page) => {
     setCurrentPage(page);
@@ -183,17 +325,51 @@ export default function App() {
   };
 
   const handleResetDemo = async () => {
-    api.resetDemoScan();
+    await api.resetDemoScan();
+
     setLatestScan(null);
     setAssets([]);
     setSelectedScanId(null);
     setScansList([]);
+
     handleNavigate("scan");
-    if (showToast) showToast("Demo mode cleared — Scanner ready for fresh input");
+
+    showToast(
+      "Demo mode cleared — Scanner ready for fresh input"
+    );
   };
 
-  if (splashState !== "hidden") {
-    return <Splash fading={splashState === "fading"} />;
+  if (authStatus === "checking") {
+    return <Splash />;
+  }
+
+  if (authStatus === "error") {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "grid",
+          placeItems: "center",
+          padding: "24px",
+          background: "#07111f",
+          color: "#e2e8f0",
+          textAlign: "center"
+        }}
+      >
+        <div>
+          <h2>MOX server unavailable</h2>
+          <p>{authError}</p>
+
+          <button onClick={() => window.location.reload()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === "unauthenticated") {
+    return <Login onLogin={handleLogin} />;
   }
 
   return (
@@ -204,15 +380,42 @@ export default function App() {
         onSelectScan={handleSelectScan}
         netstat={netstat}
         onOpenSettings={() => setShowSettings(true)}
-        isDemoMode={api.isDemoActive && api.isDemoActive()}
+        isDemoMode={
+          api.isDemoActive && api.isDemoActive()
+        }
         onResetDemo={handleResetDemo}
+        username={user?.username}
+        role={user?.role}
+        onLogout={handleLogout}
       />
 
-      <Sidebar
-        currentPage={currentPage}
-        onNavigate={handleNavigate}
-        latestScan={latestScan}
-      />
+      <button
+        type="button"
+        onClick={() => setSidebarOpen((open) => !open)}
+        aria-label={
+          sidebarOpen ? "Close sidebar" : "Open sidebar"
+        }
+        title={
+          sidebarOpen ? "Close sidebar" : "Open sidebar"
+        }
+        style={{
+          position: "fixed",
+          top: "75px",
+          left: sidebarOpen ? "250px" : "10px",
+          zIndex: 1000,
+          cursor: "pointer"
+        }}
+      >
+        {sidebarOpen ? "<" : ">"}
+      </button>
+
+      {sidebarOpen && (
+        <Sidebar
+          currentPage={currentPage}
+          onNavigate={handleNavigate}
+          latestScan={latestScan}
+        />
+      )}
 
       <main>
         {currentPage === "scan" && (
@@ -237,7 +440,9 @@ export default function App() {
             selectedAssetId={selectedAssetId}
             selectedScanId={selectedScanId}
             latestScan={latestScan}
-            onTriggerRescan={() => loadScanDetails(selectedScanId)}
+            onTriggerRescan={() =>
+              loadScanDetails(selectedScanId)
+            }
             showToast={showToast}
           />
         )}
@@ -256,7 +461,9 @@ export default function App() {
           <Cbom
             selectedScanId={selectedScanId}
             assets={assets}
-            onAssetUpdated={() => loadScanDetails(selectedScanId)}
+            onAssetUpdated={() =>
+              loadScanDetails(selectedScanId)
+            }
             showToast={showToast}
           />
         )}
@@ -265,6 +472,13 @@ export default function App() {
           <Remediation
             assets={assets}
             selectedScanId={selectedScanId}
+          />
+        )}
+
+        {currentPage === "users" && (
+          <Users
+            currentUser={user}
+            showToast={showToast}
           />
         )}
       </main>

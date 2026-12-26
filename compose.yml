@@ -1,0 +1,22 @@
+services:
+  mox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: mox-app
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      PORT: "8000"
+      MOX_DATA: /app/runtime-data
+
+    volumes:
+      - mox-data:/app/runtime-data
+
+    restart: unless-stopped
+
+volumes:
+  mox-data:

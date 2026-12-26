@@ -43,14 +43,46 @@ def _conn():
         conn.close()
 
 
-def _user(request: Request = None):
-    return {"sub": "local-analyst", "role": "admin"}
+def _user(
+    request: Request,
+    conn: sqlite3.Connection = Depends(_conn)
+):
+    token = request.cookies.get(auth.COOKIE)
 
+    payload = auth.read_token(token)
+
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required"
+        )
+
+    username = payload["sub"]
+
+    row = conn.execute(
+        "SELECT username, role FROM users WHERE username = ?",
+        (username,)
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid user session"
+        )
+
+    return {
+        "sub": row["username"],
+        "role": row["role"]
+    }
 
 class Login(BaseModel):
     username: str
     password: str
 
+class UserCreate(BaseModel):
+    username: str
+    password: str
+    role: str = "analyst"
 
 class ScanReq(BaseModel):
     path: str | None = None
@@ -370,7 +402,55 @@ def create_app() -> FastAPI:
     @app.get("/api/auth/me")
     def me(u=Depends(_user)):
         return {"username": u["sub"], "role": u["role"]}
+ 
+        @app.get("/api/users")
+        def list_users(
+            u=Depends(_user),
+            conn: sqlite3.Connection = Depends(_conn)
+        ):
+            if u["role"] != "admin":
+                raise HTTPException(status_code=403, detail="Admin access required")
 
+            rows = conn.execute(
+                "SELECT id, username, role, created_at FROM users ORDER BY id"
+            ).fetchall()
+
+            return [dict(row) for row in rows]
+
+        @app.post("/api/users", status_code=201)
+        def create_employee(
+            body: UserCreate,
+            u=Depends(_user),
+            conn: sqlite3.Connection = Depends(_conn)
+        ):
+            if u["role"] != "admin":
+                raise HTTPException(status_code=403, detail="Admin access required")
+
+            username = body.username.strip()
+
+            if not username or len(username) > 64:
+                raise HTTPException(status_code=400, detail="Invalid username")
+
+            if len(body.password) < 8 or len(body.password) > 128:
+                raise HTTPException(status_code=400, detail="Password must be 8-128 characters")
+
+            if body.role not in ("admin", "analyst", "viewer"):
+                raise HTTPException(status_code=400, detail="Invalid role")
+
+            try:
+                auth.create_user(conn, username, body.password, body.role)
+            except sqlite3.IntegrityError:
+                raise HTTPException(status_code=409, detail="Username already exists")
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+            auth.audit(conn, u["sub"], "user-created", f"{username} ({body.role})")
+
+            return {
+                "message": "User created successfully",
+                "username": username,
+                "role": body.role
+            }
     @app.get("/api/browse")
     def browse_dir(path: str = "", u=Depends(_user)):
         return browse.list_dir(path)

@@ -1,5 +1,5 @@
 import React from "react";
-import { FileCode, Wrench, Clock } from "lucide-react";
+import { FileCode, Wrench, Clock, Users } from "lucide-react";
 
 export const PLANES = [
   ["code", "Source code", "Java, Python, Go, JS crypto calls"],
@@ -71,6 +71,18 @@ export default function Sidebar({ currentPage, onNavigate, latestScan }) {
       >
         <Clock size={16} />
         History &amp; Reports
+      </div>
+
+      <div className="sl" style={{ marginTop: "18px" }}>
+        ADMINISTRATION
+      </div>
+
+      <div
+        className={`ni ${currentPage === "users" ? "on" : ""}`}
+        onClick={() => onNavigate("users")}
+      >
+        <Users size={16} />
+        Users &amp; Roles
       </div>
 
       <div className="eng">
