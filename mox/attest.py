@@ -1,6 +1,8 @@
 """Signed attestation + sector view (SPEC section 11). Counts and proofs only: no paths, hosts, IPs or key material."""
+import functools
 import hashlib
 import json
+import os
 import random
 import re
 from datetime import datetime, timezone
@@ -18,8 +20,19 @@ SECTORS = {"power": "Power & Energy", "telecom": "Telecom", "government": "Gover
            "banking": "Banking, Financial Services & Insurance", "transport": "Transport",
            "strategic": "Strategic & Public Enterprises"}
 _RAW = serialization.Encoding.Raw, serialization.PublicFormat.Raw
+
+# Fields whose values are known-safe and must not be scanned for leaked paths/hosts.
+_LEAK_SKIP_KEYS = ("schema", "scanner", "sig", "cbom_merkle_root")
+
+# IPv4 regex requires each octet <= 255, so version strings like "1.6.0.1" do NOT match.
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IPV4 = rf"\b{_OCTET}(?:\.{_OCTET}){{3}}\b"
+
 _LEAK = [re.compile(p, re.I) for p in (
-    r"[A-Za-z]:[\\/]", r"(^|[\s\"'=])\.{0,2}/[\w.-]+/", r"\\\\", r"\b\d{1,3}(\.\d{1,3}){3}\b",
+    r"[A-Za-z]:[\\/]",                          # Windows drive path
+    r"(^|[\s\"'=])\.{0,2}/[\w.-]+/",            # POSIX path
+    r"\\\\",                                    # UNC path
+    _IPV4,                                      # IPv4 (bounded octets)
     r"\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|in|gov|mil|edu|io|local|lan|internal|corp)\b")]
 
 
@@ -38,14 +51,24 @@ def key_id_for(pub: Ed25519PublicKey) -> str:
     return "op-" + hashlib.sha256(pub.public_bytes(*_RAW)).hexdigest()[:8]
 
 
-def operator_key() -> Ed25519PrivateKey:
-    """Local operator key, generated on first use in data/keys/. The private key never leaves that file."""
+@functools.lru_cache(maxsize=1)
+def _load_operator_key(path: str) -> Ed25519PrivateKey:
+    """Load (or generate) the local operator key once per process. Cached."""
     f = db.data_dir() / "keys" / "operator.ed25519"
     if not f.exists():
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(Ed25519PrivateKey.generate().private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        try:
+            os.chmod(f, 0o600)  # best effort; Windows relies on user-profile ACLs
+        except (OSError, NotImplementedError):
+            pass
     return serialization.load_pem_private_key(f.read_bytes(), None)
+
+
+def operator_key() -> Ed25519PrivateKey:
+    """Local operator key, generated on first use in data/keys/. The private key never leaves that file."""
+    return _load_operator_key(str(db.data_dir() / "keys" / "operator.ed25519"))
 
 
 def register_key(conn, pub: Ed25519PublicKey, demo=False) -> str:
@@ -83,7 +106,9 @@ def stats(conn, scan_id: int) -> dict:
 
 def readiness(assets: dict, verdicts: dict, planes: int) -> int:
     """0-100: penalised by HNDL exposure, quantum-vulnerable share and MIGRATE share; scaled by plane coverage."""
-    n = assets["total"] or 1
+    if not assets["total"]:
+        return 0  # no assets => nothing measurable; never report "fully ready"
+    n = assets["total"]
     raw = 100 - (50 * assets["hndl_exposed"] + 30 * assets["quantum_vulnerable"] + 20 * verdicts["migrate"]) / n
     return max(0, min(100, round(raw * (0.8 + 0.2 * min(planes, 7) / 7))))
 
@@ -98,6 +123,8 @@ def sign(body: dict, key: Ed25519PrivateKey) -> dict:
 def verify(att: dict, conn) -> bool:
     _ensure_tables(conn)
     try:
+        if att.get("schema") != SCHEMA:
+            return False
         sig = att["signature"]
         row = conn.execute("SELECT pub FROM operator_keys WHERE key_id=?", (sig["key_id"],)).fetchone()
         if sig["alg"] != "Ed25519" or not row:
@@ -117,7 +144,7 @@ def leaks(att: dict, forbidden=()) -> list[str]:
         if isinstance(o, dict):
             for k, v in o.items():
                 walk(v, k)
-        elif isinstance(o, str) and key not in ("schema", "sig", "cbom_merkle_root"):
+        elif isinstance(o, str) and key not in _LEAK_SKIP_KEYS:
             if any(p.search(o) for p in _LEAK) or any(t and t in o for t in forbidden):
                 bad.append(o)
     walk(att)
@@ -129,27 +156,33 @@ def build(conn, scan_id: int, sector: str = "government") -> dict:
     if sector not in SECTORS:
         raise ValueError(f"sector must be one of {', '.join(SECTORS)}")
     scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
+    if not scan:
+        raise ValueError(f"scan {scan_id} not found")
     from .coverage import ran
     st, planes = stats(conn, scan_id), len(ran(scan))  # coverage = planes that ran, not planes that found something
     assets = {k: st[k] for k in ("total", "hndl_exposed", "quantum_vulnerable", "safe_or_out_of_scope")}
     key = operator_key()
     register_key(conn, key.public_key())
+    root = cbom_root(cbom.build(conn, scan_id))  # build CBOM once, reuse for self-check
     body = {"schema": SCHEMA, "sector": sector, "scan_date": scan["started_at"][:10],
             "coverage": {"planes": planes, "files": scan["files_scanned"]}, "assets": assets,
             "verdicts": st["verdicts"], "readiness_index": readiness(assets, st["verdicts"], planes),
-            "hybrid_pq_count": st["hybrid"], "cbom_merkle_root": cbom_root(cbom.build(conn, scan_id)),
+            "hybrid_pq_count": st["hybrid"], "cbom_merkle_root": root,
             "scanner": SCANNER}
     att = sign(body, key)
-    checks = self_check(conn, att, scan_id)
+    checks = self_check(conn, att, scan_id, expected_root=root)
     if not all(c["ok"] for c in checks):
         raise ValueError("attestation self-check failed: " + "; ".join(c["name"] for c in checks if not c["ok"]))
     return att
 
 
-def self_check(conn, att: dict, scan_id: int) -> list[dict]:
+def self_check(conn, att: dict, scan_id: int, expected_root: str | None = None) -> list[dict]:
     forbidden = {r["file"] for r in conn.execute("SELECT DISTINCT file FROM findings WHERE scan_id=?", (scan_id,))}
-    forbidden.add(conn.execute("SELECT target FROM scans WHERE id=?", (scan_id,)).fetchone()["target"])
-    root_ok = att.get("cbom_merkle_root") == cbom_root(cbom.build(conn, scan_id))
+    row = conn.execute("SELECT target FROM scans WHERE id=?", (scan_id,)).fetchone()
+    if row:
+        forbidden.add(row["target"])
+    root = expected_root if expected_root is not None else cbom_root(cbom.build(conn, scan_id))
+    root_ok = att.get("cbom_merkle_root") == root
     kid = att.get("signature", {}).get("key_id", "?")
     return [{"name": "Root re-derived from local CBOM", "ok": root_ok},
             {"name": "No field contains a path or host", "ok": not leaks(att, forbidden)},
@@ -168,19 +201,19 @@ def demo_attestations(conn, seed: int = 26164) -> int:
     conn.execute("DELETE FROM attestations WHERE demo=1")
     conn.execute("DELETE FROM operator_keys WHERE demo=1")
     rnd, n = random.Random(seed), 0
-    for sector, (ops, idx, size) in _PROFILE.items():
+    for sector, (ops, base_readiness, size) in _PROFILE.items():
         for i in range(ops):
             key = Ed25519PrivateKey.generate()
             total = max(20, int(rnd.gauss(size, size * .2)))
-            qv = int(total * min(.9, max(.2, rnd.gauss(1 - idx / 120, .08))))
-            hndl = int(qv * min(.9, max(.15, rnd.gauss(.62 - idx / 250, .07))))
+            qv = int(total * min(.9, max(.2, rnd.gauss(1 - base_readiness / 120, .08))))
+            hndl = int(qv * min(.9, max(.15, rnd.gauss(.62 - base_readiness / 250, .07))))
             mig = int(qv * rnd.uniform(.6, .85))
             con = int((qv - mig) * rnd.uniform(.4, .8))
             assets = {"total": total, "hndl_exposed": hndl, "quantum_vulnerable": qv, "safe_or_out_of_scope": total - qv}
             verdicts = {"migrate": mig, "contain": con, "accept": total - mig - con}
             body = {"schema": SCHEMA, "sector": sector, "scan_date": f"2026-09-{rnd.randint(1, 23):02d}",
                     "coverage": {"planes": rnd.randint(5, 7), "files": rnd.randint(300, 4000)}, "assets": assets,
-                    "verdicts": verdicts, "readiness_index": 0, "hybrid_pq_count": int(qv * idx / 600),
+                    "verdicts": verdicts, "readiness_index": 0, "hybrid_pq_count": int(qv * base_readiness / 600),
                     "cbom_merkle_root": hashlib.sha256(f"demo-{sector}-{i}-{seed}".encode()).hexdigest(),
                     "scanner": SCANNER}
             body["readiness_index"] = max(0, min(100, round(readiness(assets, verdicts, body["coverage"]["planes"])
@@ -197,8 +230,9 @@ def demo_attestations(conn, seed: int = 26164) -> int:
 
 def sector_view(conn) -> dict:
     _ensure_tables(conn)
-    rows = [(r["id"], json.loads(r["data"])) for r in conn.execute("SELECT id,data FROM attestations ORDER BY id")]
-    good = [(i, a) for i, a in rows if verify(a, conn)]
+    rows = [(r["id"], r["demo"], json.loads(r["data"]))
+            for r in conn.execute("SELECT id,demo,data FROM attestations ORDER BY id")]
+    good = [(i, a) for i, _d, a in rows if verify(a, conn)]
     sectors = []
     for sid, name in SECTORS.items():
         mine = [a for _, a in good if a["sector"] == sid]
@@ -214,7 +248,7 @@ def sector_view(conn) -> dict:
                         "hybrid": sum(a["hybrid_pq_count"] for a in mine),
                         "wave": 1 if idx < 35 else 2 if idx < 55 else 3})
     sectors.sort(key=lambda s: -s["hndl_exposed"])  # sector table sorted by exposed assets (Task B3)
-    return {"demo": any(a for _, a in rows),
+    return {"demo": any(d for _, d, _ in rows),
             "kpi": {"attestations": len(good), "rejected": len(rows) - len(good), "sectors": len(sectors),
                     "hndl_exposed": sum(s["hndl_exposed"] for s in sectors),
                     "leaks": sum(len(leaks(a)) for _, a in good)},

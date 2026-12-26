@@ -1,5 +1,4 @@
-import React, { useState, useEffect } from "react";
-import { api } from "../api";
+import React, { useState } from "react";
 
 const WN = {
   1: "Now — already broken or disallowed",
@@ -18,18 +17,43 @@ const PRIORITY_MAP = {
 
 const PRIORITY_ORDER = { P1: 1, P2: 2, P3: 3, P4: 4 };
 
+const WAVES_ORDER = [1, 2, 3, 4, 5];
+const VISIBLE_PER_WAVE = 6;
+
+// Normalize wave: accept number or numeric string; 0/invalid falls back by verdict.
+function waveOf(a) {
+  const w = Number(a.wave);
+  if (w >= 1 && w <= 5) return w;
+  return a.verdict === "ACCEPT" ? 5 : 1;
+}
+
+// Strip only a trailing ":<line>" — never split on drive-letter colons (C:\...).
+function locationOf(a) {
+  const raw =
+    a.primary_location ||
+    (Array.isArray(a.files) && a.files[0]) ||
+    "—";
+  return String(raw).replace(/:\d+$/, "");
+}
+
 function repl(a) {
   if (a.replacement) return [a.replacement];
-  if (a.replacements && a.replacements[0]) return [a.replacements[0].to, a.replacements[0].note || ""];
+  if (a.replacements && a.replacements[0])
+    return [a.replacements[0].to, a.replacements[0].note || ""];
+
   const x = a.algorithm || a.label?.split(" ")[0] || "RSA";
-  const loc = a.primary_location || a.files?.[0] || "";
+  const loc = locationOf(a);
+
   if (x === "RSA")
     return [
       "ML-KEM-768 (FIPS 203) for key exchange · ML-DSA-65 (FIPS 204) for signatures",
       "Hybrid X25519MLKEM768 in TLS during transition",
     ];
   if (x === "ECDSA")
-    return ["ML-DSA-65 (FIPS 204)", "Hybrid ECDSA + ML-DSA certificates during transition"];
+    return [
+      "ML-DSA-65 (FIPS 204)",
+      "Hybrid ECDSA + ML-DSA certificates during transition",
+    ];
   if (["DES", "3DES", "RC4"].includes(x))
     return ["AES-256-GCM", "Grover halves key strength — 256-bit keys stay safe"];
   if (x === "AES")
@@ -46,23 +70,26 @@ function repl(a) {
   ];
 }
 
-export default function Remediation({ assets = [], selectedScanId }) {
-  const [backendWaves, setBackendWaves] = useState([]);
+function assetKey(a, idx) {
+  return (
+    a.id ??
+    `${a.algorithm || a.label || "alg"}-${locationOf(a)}-${a.key_size || ""}-${idx}`
+  );
+}
 
-  useEffect(() => {
-    if (selectedScanId) {
-      api.roadmap(selectedScanId)
-        .then((res) => {
-          if (Array.isArray(res) && res.length > 0) {
-            setBackendWaves(res);
-          }
-        })
-        .catch((err) => {
-          console.warn("Roadmap fetch error:", err);
-        });
-    }
-  }, [selectedScanId]);
-  const wavesOrder = [1, 2, 4, 5];
+export default function Remediation({ assets = [] }) {
+  const [expanded, setExpanded] = useState(() => new Set());
+
+  const toggleWave = (w) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(w)) next.delete(w);
+      else next.add(w);
+      return next;
+    });
+  };
+
+  const hasAssets = Array.isArray(assets) && assets.length > 0;
 
   return (
     <section className="page on" id="p-rem">
@@ -77,72 +104,134 @@ export default function Remediation({ assets = [], selectedScanId }) {
       </div>
 
       <div className="card">
-        {assets.length === 0 ? (
+        {!hasAssets ? (
           <div style={{ padding: "36px 20px", textAlign: "center", color: "var(--mut)" }}>
-            <p style={{ margin: 0, fontSize: "14px", fontWeight: 600, color: "var(--ink)" }}>No cryptographic assets detected</p>
-            <p style={{ margin: "6px 0 0", fontSize: "13px" }}>Run a scan on code, certificates, or endpoints to generate migration waves and recommendations.</p>
+            <p style={{ margin: 0, fontSize: "14px", fontWeight: 600, color: "var(--ink)" }}>
+              No cryptographic assets detected
+            </p>
+            <p style={{ margin: "6px 0 0", fontSize: "13px" }}>
+              Run a scan on code, certificates, or endpoints to generate migration waves and
+              recommendations.
+            </p>
           </div>
         ) : (
-          wavesOrder.map((w) => {
+          WAVES_ORDER.map((w) => {
             const waveAssets = assets
-              .filter((a) => (a.wave || (a.verdict === "ACCEPT" ? 5 : 1)) === w)
+              .filter((a) => waveOf(a) === w)
               .sort((a, b) => {
                 const pa = PRIORITY_ORDER[a.priority] || 4;
                 const pb = PRIORITY_ORDER[b.priority] || 4;
                 if (pa !== pb) return pa - pb;
                 return (b.score || 0) - (a.score || 0);
               });
+
             if (waveAssets.length === 0) return null;
 
-          return (
-            <div key={w} className="wave">
-              <div className="wn">
-                Wave {w}
-                <small>{WN[w]}</small>
-                <small>
-                  <b>{waveAssets.length}</b> assets
-                </small>
-              </div>
+            const isExpanded = expanded.has(w);
+            const visible = isExpanded
+              ? waveAssets
+              : waveAssets.slice(0, VISIBLE_PER_WAVE);
+            const hiddenCount = waveAssets.length - visible.length;
 
-              <div>
-                {waveAssets.slice(0, 6).map((a, idx) => {
-                  const cfg = PRIORITY_MAP[a.priority || "P4"] || PRIORITY_MAP.P4;
-                  const alg = a.algorithm || a.label?.split(" ")[0] || "RSA";
-                  const keySize = a.key_size ? `-${a.key_size}` : "";
-                  const loc = (a.primary_location || a.files?.[0] || "—").split(":")[0];
-                  const r = repl(a);
+            return (
+              <div key={w} className="wave">
+                <div className="wn">
+                  Wave {w}
+                  <small>{WN[w]}</small>
+                  <small>
+                    <b>{waveAssets.length}</b>{" "}
+                    {waveAssets.length === 1 ? "asset" : "assets"}
+                  </small>
+                </div>
 
-                  return (
-                    <div key={a.id || idx} className="ai">
-                      <span className={`pill ${cfg.pill}`} title={a.priority_reason || ""}>
-                        {cfg.code}
-                      </span>
-                      <b style={{ minWidth: "150px" }}>
-                        {alg}
-                        {keySize}
-                      </b>
-                      <span className="arr">→</span>
-                      <span style={{ color: "var(--ok)", fontWeight: 600 }}>{r[0]}</span>
-                      <span
-                        className="mono"
-                        style={{ marginLeft: "auto", fontSize: "11.5px", color: "var(--mut)" }}
-                      >
-                        {loc}
-                      </span>
+                <div>
+                  {visible.map((a, idx) => {
+                    const cfg = PRIORITY_MAP[a.priority] || PRIORITY_MAP.P4;
+                    const alg = a.algorithm || a.label?.split(" ")[0] || "RSA";
+                    const keySize = a.key_size ? `-${a.key_size}` : "";
+                    const loc = locationOf(a);
+                    const r = repl(a);
+                    const note = r[1] || "";
+
+                    return (
+                      <div key={assetKey(a, idx)} className="ai">
+                        <span
+                          className={`pill ${cfg.pill}`}
+                          title={a.priority_reason || ""}
+                          aria-label={`Priority ${cfg.code}${
+                            a.priority_reason ? `: ${a.priority_reason}` : ""
+                          }`}
+                        >
+                          {cfg.code}
+                        </span>
+                        <b style={{ minWidth: "150px" }}>
+                          {alg}
+                          {keySize}
+                        </b>
+                        <span className="arr">→</span>
+                        <span
+                          style={{ color: "var(--ok)", fontWeight: 600 }}
+                          title={note}
+                        >
+                          {r[0]}
+                        </span>
+                        {note && (
+                          <span
+                            style={{
+                              fontSize: "11.5px",
+                              color: "var(--mut)",
+                              marginLeft: "8px",
+                            }}
+                          >
+                            ({note})
+                          </span>
+                        )}
+                        <span
+                          className="mono"
+                          style={{
+                            marginLeft: "auto",
+                            fontSize: "11.5px",
+                            color: "var(--mut)",
+                          }}
+                        >
+                          {loc}
+                        </span>
+                      </div>
+                    );
+                  })}
+
+                  {hiddenCount > 0 && (
+                    <div style={{ fontSize: "12px", color: "var(--mut)", marginTop: "6px" }}>
+                      + {hiddenCount} more
                     </div>
-                  );
-                })}
+                  )}
 
-                {waveAssets.length > 6 && (
-                  <div style={{ fontSize: "12px", color: "var(--mut)", marginTop: "6px" }}>
-                    + {waveAssets.length - 6} more
-                  </div>
-                )}
+                  {waveAssets.length > VISIBLE_PER_WAVE && (
+                    <button
+                      type="button"
+                      onClick={() => toggleWave(w)}
+                      style={{
+                        marginTop: "8px",
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        color: "var(--acc, var(--ok))",
+                        background: "none",
+                        border: "none",
+                        padding: 0,
+                        cursor: "pointer",
+                        textDecoration: "underline",
+                      }}
+                    >
+                      {isExpanded
+                        ? "Show fewer"
+                        : `Show all ${waveAssets.length}`}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })
-      )}
+            );
+          })
+        )}
       </div>
     </section>
   );
