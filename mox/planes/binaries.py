@@ -36,17 +36,18 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
         data = path.read_bytes()
     except OSError:
         return []
+    rules = _rules()
     out, seen = [], set()
     for sm in _STRINGS.finditer(data):
         s = sm.group().decode("ascii")
-        for rx, alg in _rules():
+        for rx, alg in rules:
             for m in rx.finditer(s):
                 name = m.group() if alg == "@match" else alg
                 key = (name, m.group())
                 if key in seen:
                     continue
                 seen.add(key)
-                out.append(Finding(NAME, name, rel, 0, evidence=f"string '{m.group()}'", confidence="medium",
+                out.append(Finding(NAME, name, rel, 0, evidence=f"string '{m.group()}'", confidence="low",
                                    detector="binary-strings",
                                    meta={"kind": "binary-string", "offset": sm.start() + m.start()}))
     return out

@@ -1,5 +1,6 @@
 """Plane 5 - certificates & keys (PEM/DER/PKCS#12). Only public facts + SPKI SHA-256 are kept;
 private key material is parsed in memory to read its public half and never persisted."""
+import base64
 import hashlib
 import re
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from ..nist import norm_curve
 NAME = "certificates"
 EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p12", ".pfx", ".p8", ".pub"}
 P12_PASSWORDS = (None, b"", b"changeit", b"password")
-_PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.S)
+_PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
 _PQC_OIDS = {
     "1.3.6.1.4.1.2.267.12.4.4": ("ML-DSA", 44),
     "1.3.6.1.4.1.2.267.12.6.5": ("ML-DSA", 65),
@@ -25,19 +26,62 @@ _PQC_OIDS = {
     "2.16.840.1.101.3.4.3.18": ("ML-DSA", 65),
     "2.16.840.1.101.3.4.3.19": ("ML-DSA", 87),
     "2.16.840.1.101.3.4.3.20": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.21": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.22": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.23": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.24": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.25": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.26": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.27": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.28": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.29": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.30": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.31": ("SLH-DSA", 256),
     "2.16.840.1.101.3.4.4.1": ("ML-KEM", 512),
     "2.16.840.1.101.3.4.4.2": ("ML-KEM", 768),
     "2.16.840.1.101.3.4.4.3": ("ML-KEM", 1024),
 }
 
 
+def _encode_oid_der(oid: str) -> bytes:
+    """Encode a dotted OID into its ASN.1 DER TLV (tag 0x06 + length + base-128 VLQ)."""
+    parts = [int(x) for x in oid.split(".")]
+    if len(parts) < 2 or parts[0] not in (0, 1, 2) or (parts[0] < 2 and parts[1] >= 40):
+        raise ValueError(f"invalid OID: {oid}")
+    body = bytearray([40 * parts[0] + parts[1]])
+    for arc in parts[2:]:
+        if arc < 0:
+            raise ValueError(f"negative OID arc in {oid}")
+        buf = [arc & 0x7F]
+        arc >>= 7
+        while arc:
+            buf.append((arc & 0x7F) | 0x80)
+            arc >>= 7
+        body.extend(reversed(buf))
+    return bytes([0x06, len(body)]) + bytes(body)
+
+
+_PQC_OID_PATTERNS = [
+    (oid.encode("ascii"), _encode_oid_der(oid), alg, size)
+    for oid, (alg, size) in _PQC_OIDS.items()
+]
+
+
 def _check_pqc_oid(raw: bytes):
-    for oid, (alg, size) in _PQC_OIDS.items():
-        if oid.encode("ascii") in raw or bytes.fromhex(
-            "".join(f"{int(x):02x}" for x in oid.split(".")[2:])
-        ) in raw:
+    for oid_ascii, oid_der, alg, size in _PQC_OID_PATTERNS:
+        if oid_der in raw or oid_ascii in raw:
             return alg, size
     return None
+
+
+def _decode_pem_body(body: bytes) -> bytes:
+    compact = re.sub(rb"\s+", b"", body)
+    if not compact:
+        return b""
+    try:
+        return base64.b64decode(compact, validate=True)
+    except Exception:
+        return b""
 
 
 def wants(path: Path) -> bool:
@@ -101,7 +145,7 @@ def _locked(rel, line, why) -> Finding:
                    meta={"kind": "locked"})
 
 
-def _pem_block(rel, line, kind, block: bytes) -> list[Finding]:
+def _pem_block(rel, line, kind, block: bytes, body: bytes = b"") -> list[Finding]:
     try:
         if kind == "CERTIFICATE":
             return cert_findings(rel, line, x509.load_pem_x509_certificate(block))
@@ -114,7 +158,10 @@ def _pem_block(rel, line, kind, block: bytes) -> list[Finding]:
     except TypeError:
         return [_locked(rel, line, "encrypted private key; algorithm not inspected")]
     except Exception:
-        pqc = _check_pqc_oid(block)
+        der = _decode_pem_body(body) if body else b""
+        pqc = _check_pqc_oid(der) if der else None
+        if not pqc:
+            pqc = _check_pqc_oid(block)
         if pqc:
             alg, size = pqc
             return [Finding(NAME, alg, rel, line, size, evidence=f"PQC {kind.lower()} {alg}-{size}",
@@ -148,6 +195,11 @@ def _der(rel, data: bytes) -> list[Finding]:
             return attempt()
         except Exception:
             continue
+    pqc = _check_pqc_oid(data)
+    if pqc:
+        alg, size = pqc
+        return [Finding(NAME, alg, rel, 0, size, evidence=f"PQC DER object {alg}-{size}",
+                        confidence="high", detector="oid-parse", meta={"kind": "pqc-object"})]
     return []
 
 
@@ -165,6 +217,6 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
         out = []
         for m in _PEM.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
-            out += _pem_block(rel, line, m.group(1), m.group().encode("ascii"))
+            out += _pem_block(rel, line, m.group(1), m.group().encode("ascii"), m.group(2).encode("ascii"))
         return out
     return _der(rel, data)

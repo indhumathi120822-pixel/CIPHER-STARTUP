@@ -1,44 +1,63 @@
 """Plane 7 - 100% On-Premise / Air-Gapped Live TLS Probe (`scan --probe host:port`).
-Strictly inspects internal/on-premise servers with zero cloud or external network calls."""
+Resolves target once and connects directly to the validated IP to prevent DNS rebinding TOCTOU."""
 import ipaddress
 import socket
 import ssl
 
 from cryptography import x509
 
+from .. import tls_policy
 from ..models import Finding
 from ..nist import table
 from .certs import cert_findings
 from .configs import _cipher_algs, static_rsa_suites
 
 NAME = "tls"
-_LOCAL_SUFFIXES = (".local", ".internal", ".lan", ".corp", ".intranet", ".home", ".localhost")
 
 
-def _assert_on_premise_target(host: str, allow_external: bool = False) -> str:
-    """Resolve host locally and verify it belongs to private/loopback on-premise space."""
-    clean = host.strip().lower()
-    if allow_external:
-        return host
-    if clean == "localhost" or clean.endswith(_LOCAL_SUFFIXES):
-        return host
+def _resolve_and_validate(host: str, port: int, allow_external: bool = False) -> tuple[str, str]:
+    """Resolve `host` once (IPv4 & IPv6), validate every returned address against SSRF/air-gap rules,
+    and return (validated_ip, clean_hostname) so callers connect directly to the validated IP."""
+    clean = tls_policy.normalize_host(host)
+    if not clean:
+        raise ValueError("TLS probe host cannot be empty")
+    if not 1 <= int(port) <= 65535:
+        raise ValueError(f"Invalid TLS probe port: {port}")
+
     try:
         ip = ipaddress.ip_address(clean)
-        if ip.is_private or ip.is_loopback or ip.is_link_local:
-            return host
-        raise PermissionError(f"Blocked external/cloud IP '{host}' in strict on-premise mode")
+        if tls_policy.is_blocked_ip(ip):
+            raise PermissionError(f"Blocked link-local/metadata/reserved IP '{clean}'")
+        if not allow_external and not (ip.is_private or ip.is_loopback):
+            raise PermissionError(f"Blocked external/cloud IP '{clean}' in strict on-premise mode")
+        return str(ip), clean
     except ValueError:
-        # Hostname: resolve via local DNS / /etc/hosts only and check resolved IP
+        pass
+
+    try:
+        infos = socket.getaddrinfo(clean, int(port), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ConnectionError(f"Could not resolve host '{clean}'") from exc
+
+    if not infos:
+        raise ConnectionError(f"No addresses found for host '{clean}'")
+
+    validated_ips: list[str] = []
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
         try:
-            resolved = socket.gethostbyname(host)
-            ip = ipaddress.ip_address(resolved)
-            if ip.is_private or ip.is_loopback or ip.is_link_local:
-                return resolved
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise PermissionError(f"Unexpected resolved address '{raw_ip}' for '{clean}'")
+        if tls_policy.is_blocked_ip(ip):
+            raise PermissionError(f"Blocked link-local/metadata/reserved IP '{raw_ip}' for '{clean}'")
+        if not allow_external and not (ip.is_private or ip.is_loopback):
             raise PermissionError(
-                f"Blocked external/cloud domain '{host}' ({resolved}) in strict on-premise mode"
+                f"Blocked external/cloud domain '{clean}' ({raw_ip}) in strict on-premise mode"
             )
-        except socket.gaierror as exc:
-            raise ConnectionError(f"Could not resolve internal host '{host}' locally") from exc
+        validated_ips.append(str(ip))
+
+    return validated_ips[0], clean
 
 
 def _make_ctx(min_ver=None, max_ver=None) -> ssl.SSLContext:
@@ -55,41 +74,64 @@ def _make_ctx(min_ver=None, max_ver=None) -> ssl.SSLContext:
     return ctx
 
 
-def _probe_legacy_versions(host: str, port: int, timeout: float) -> list[str]:
+def _probe_legacy_versions(target_ip: str, port: int, timeout: float, server_hostname: str) -> list[str]:
     """Check if the internal server still accepts deprecated TLSv1 or TLSv1.1 handshakes."""
     accepted = []
     for ver_enum, label in ((ssl.TLSVersion.TLSv1, "TLSv1"), (ssl.TLSVersion.TLSv1_1, "TLSv1.1")):
         try:
             ctx = _make_ctx(min_ver=ver_enum, max_ver=ver_enum)
-            with socket.create_connection((host, port), timeout=min(timeout, 3.0)) as sock:
-                with ctx.wrap_socket(sock, server_hostname=host):
+            with socket.create_connection((target_ip, port), timeout=min(timeout, 3.0)) as sock:
+                with ctx.wrap_socket(sock, server_hostname=server_hostname):
                     accepted.append(label)
         except Exception:
             continue
     return accepted
 
 
+def _parse_chain(chain, leaf_der: bytes | None) -> list[x509.Certificate]:
+    parsed: list[x509.Certificate] = []
+    for item in chain or []:
+        try:
+            if isinstance(item, x509.Certificate):
+                parsed.append(item)
+            elif isinstance(item, (bytes, bytearray)):
+                parsed.append(x509.load_der_x509_certificate(bytes(item)))
+        except Exception:
+            continue
+    if not parsed and leaf_der:
+        try:
+            parsed.append(x509.load_der_x509_certificate(leaf_der))
+        except Exception:
+            pass
+    return parsed
+
+
 def probe(host: str, port: int, timeout: float = 5.0, allow_external: bool = False) -> list[Finding]:
-    _assert_on_premise_target(host, allow_external=allow_external)
+    port = int(port)
+    target_ip, clean_host = _resolve_and_validate(host, port, allow_external=allow_external)
 
     ctx = _make_ctx()
-    rel = f"tls://{host}:{port}"
-    with socket.create_connection((host, port), timeout=timeout) as sock:
-        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+    display_host = f"[{clean_host}]" if ":" in clean_host else clean_host
+    rel = f"tls://{display_host}:{port}"
+
+    with socket.create_connection((target_ip, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=clean_host) as ssock:
             proto = ssock.version()
             cipher = ssock.cipher()
             der = ssock.getpeercert(binary_form=True)
             chain = ssock.get_unverified_chain() if hasattr(ssock, "get_unverified_chain") else []
 
+    certs_to_check = _parse_chain(chain, der)
     cipher_name = cipher[0] if cipher else ""
     cipher_bits = cipher[2] if cipher and len(cipher) > 2 else None
     base = {
-        "host": host,
+        "host": clean_host,
+        "resolved_ip": target_ip,
         "port": port,
         "protocol": proto,
         "cipher": cipher_name or None,
         "cipher_bits": cipher_bits,
-        "chain_length": len(chain) if chain else (1 if der else 0),
+        "chain_length": len(certs_to_check),
         "deployment": "on-premise",
     }
 
@@ -102,7 +144,6 @@ def probe(host: str, port: int, timeout: float = 5.0, allow_external: bool = Fal
             out.append(f)
 
     # 1. Offline inspection of Leaf Certificate & Full Certificate Chain
-    certs_to_check = list(chain) if chain else ([x509.load_der_x509_certificate(der)] if der else [])
     for idx, cert in enumerate(certs_to_check):
         for f in cert_findings(rel, 0, cert, plane=NAME):
             f.confidence, f.detector = "high", "tls-handshake"
@@ -114,7 +155,7 @@ def probe(host: str, port: int, timeout: float = 5.0, allow_external: bool = Fal
     offered_protos = []
     if proto:
         offered_protos.append(proto)
-    for leg in _probe_legacy_versions(host, port, timeout):
+    for leg in _probe_legacy_versions(target_ip, port, timeout, server_hostname=clean_host):
         if leg not in offered_protos:
             offered_protos.append(leg)
 
