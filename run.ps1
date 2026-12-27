@@ -16,10 +16,5 @@ if (-not (Test-Path web\node_modules)) {
 npm --prefix web run build
 if ($LASTEXITCODE) { throw "web build failed" }
 
-if (-not (Test-Path demo_target)) { & $py -m mox make-demo }
-
-& $py -m mox scan demo_target
-& $py -m mox demo-attestations
-
 Write-Host "MOX running on http://127.0.0.1:8000 (Ctrl+C to stop)"
 & $py -m mox serve

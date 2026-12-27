@@ -268,6 +268,7 @@ export default function App() {
 
     return null;
   }, []);
+
   useEffect(() => {
     if (authStatus !== "authenticated") return;
 
@@ -324,21 +325,6 @@ export default function App() {
     await loadAllScans();
   };
 
-  const handleResetDemo = async () => {
-    await api.resetDemoScan();
-
-    setLatestScan(null);
-    setAssets([]);
-    setSelectedScanId(null);
-    setScansList([]);
-
-    handleNavigate("scan");
-
-    showToast(
-      "Demo mode cleared — Scanner ready for fresh input"
-    );
-  };
-
   if (authStatus === "checking") {
     return <Splash />;
   }
@@ -380,10 +366,6 @@ export default function App() {
         onSelectScan={handleSelectScan}
         netstat={netstat}
         onOpenSettings={() => setShowSettings(true)}
-        isDemoMode={
-          api.isDemoActive && api.isDemoActive()
-        }
-        onResetDemo={handleResetDemo}
         username={user?.username}
         role={user?.role}
         onLogout={handleLogout}

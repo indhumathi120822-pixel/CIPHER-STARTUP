@@ -457,23 +457,14 @@ def create_app() -> FastAPI:
 
     @app.post("/api/scans")
     def start_scan(body: ScanReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
-        target = body.path or str(ROOT / "demo_target")
+        if not body.path or not body.path.strip():
+            raise HTTPException(400, "Scan target path is required")
+        target = body.path.strip()
         try:
             s = scanner.scan(target, probe=body.probe, conn=conn, settings=_settings(conn), overrides=_overrides(conn))
         except (FileNotFoundError, PermissionError) as e:
             raise HTTPException(400, str(e))
         auth.audit(conn, u["sub"], "scan", f"{target} -> {s['findings']} findings, {s['assets']} assets")
-        return s
-
-    @app.post("/api/demo/scan")
-    @app.get("/api/demo/scan")
-    def demo_scan(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
-        target = ROOT / "demo_target"
-        if not target.is_dir():
-            from . import demo_target
-            demo_target.build(target)
-        s = scanner.scan(str(target), conn=conn, settings=_settings(conn), overrides=_overrides(conn))
-        auth.audit(conn, u["sub"], "demo-scan", f"Demo target scanned -> {s['findings']} findings, {s['assets']} assets")
         return s
 
     def _resolve_source(body: StartReq):
@@ -710,6 +701,7 @@ def create_app() -> FastAPI:
         if not scan:
             return {"scan": None}
         return _summary(conn, scan, _assets(conn, scan["id"]))
+
     @app.get("/api/scans/compare")
     def scan_compare(
         scan_id: int,
@@ -1204,8 +1196,11 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Frontend build not found")
 
     return app
-app=create_app()
+
+
+app = create_app()
+
+
 def serve(port: int = 8000):
     import uvicorn
     uvicorn.run(app, host='127.0.0.1', port=port)
-

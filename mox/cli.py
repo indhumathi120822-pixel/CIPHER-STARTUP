@@ -3,18 +3,6 @@ import sys
 from pathlib import Path
 
 from . import db, netguard, scanner
-from .db import ROOT
-
-
-def _make_demo(a):
-    from . import demo_target
-    out = demo_target.build(Path(a.out))
-    print(f"demo target written to {out}")
-
-
-def _demo_tls(a):
-    from . import demo_tls
-    demo_tls.run(Path(a.dir), a.host, a.port)
 
 
 def _scan(a):
@@ -27,16 +15,6 @@ def _scan(a):
     for msg in ([s["coverage_warning"]] if s["coverage_warning"] else []) + ([s["probe_error"]] if s["probe_error"] else []) + s["errors"]:
         print("warning:", msg, file=sys.stderr)
     return 1 if s["probe_error"] else 0
-
-
-def _demo_attestations(_a):
-    from . import attest
-    conn = db.connect()
-    n = attest.demo_attestations(conn)
-    v = attest.sector_view(conn)
-    print(f"{n} simulated signed attestations (demo data) across {v['kpi']['sectors']} sectors; "
-          f"{v['kpi']['attestations']} verified, {v['kpi']['rejected']} rejected")
-    conn.close()
 
 
 def _bench(a):
@@ -79,14 +57,6 @@ def main(argv=None):
     netguard.install()
     p = argparse.ArgumentParser(prog="mox", description="MOX - offline quantum-vulnerable crypto scanner")
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("make-demo", help="generate the gov-portal-legacy demo target")
-    c.add_argument("--out", default=str(ROOT / "demo_target"))
-    c.set_defaults(fn=_make_demo)
-    c = sub.add_parser("demo-tls", help="serve the demo api-gw cert on 127.0.0.1:8443")
-    c.add_argument("--dir", default=str(ROOT / "demo_target"))
-    c.add_argument("--host", default="127.0.0.1")
-    c.add_argument("--port", type=int, default=8443)
-    c.set_defaults(fn=_demo_tls)
     c = sub.add_parser("scan", help="scan a directory (optionally probe a live TLS endpoint)")
     c.add_argument("path")
     c.add_argument("--probe", metavar="HOST:PORT")
@@ -98,8 +68,6 @@ def main(argv=None):
     c = sub.add_parser("serve", help="serve API + web UI on 127.0.0.1:8000")
     c.add_argument("--port", type=int, default=8000)
     c.set_defaults(fn=lambda a: __import__("mox.api", fromlist=["x"]).serve(port=a.port))
-    c = sub.add_parser("demo-attestations", help="simulated signed attestations for 6 sectors (demo data)")
-    c.set_defaults(fn=_demo_attestations)
     c = sub.add_parser("bench", help="scan paths and print the numbers for the slides")
     c.add_argument("paths", nargs="*")
     c.set_defaults(fn=_bench)

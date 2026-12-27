@@ -559,7 +559,7 @@ export default function CodeEdit({
                   <div style={{ display: "grid", gridTemplateColumns: "130px 1fr" }}>
                     <span style={{ color: "var(--mut)" }}>Fingerprint:</span>
                     <span className="mono" style={{ fontSize: "11px", wordBreak: "break-all", color: "#F8FAFC" }}>
-                      {assetDetails.fingerprint || firstFinding.fingerprint || "SHA256:4b91f…"}
+                      {assetDetails.fingerprint || firstFinding.fingerprint || "—"}
                     </span>
                   </div>
                   {firstFinding.meta?.expires && (

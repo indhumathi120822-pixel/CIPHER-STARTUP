@@ -42,9 +42,9 @@ export default function Dashboard({ latestScan, assets = [], onNavigate, onOpenA
   }
 
   const scan = latestScan.scan;
-  const targetName = scan.target ? scan.target.split(/[\\/]/).pop() : "demo_target";
+  const targetName = scan.target ? scan.target.split(/[\\/]/).pop() : "Unnamed project";
   const filesCount = scan.files_scanned || 0;
-  const planesCount = latestScan.kpi?.planes || (scan.planes ? Object.keys(scan.planes).length : 6);
+  const planesCount = latestScan.kpi?.planes ?? (scan.planes ? Object.keys(scan.planes).length : 0);
   const scanSeconds = scan.seconds !== undefined ? Number(scan.seconds).toFixed(3) : "0.000";
   const findingsCount = scan.findings_count || assets.length;
 
