@@ -3,7 +3,6 @@ import functools
 import hashlib
 import json
 import os
-import random
 import re
 from datetime import datetime, timezone
 
@@ -42,9 +41,9 @@ def _canon(obj) -> bytes:
 
 def _ensure_tables(conn):
     conn.executescript("""
-CREATE TABLE IF NOT EXISTS operator_keys(key_id TEXT PRIMARY KEY, pub TEXT, demo INTEGER);
+CREATE TABLE IF NOT EXISTS operator_keys(key_id TEXT PRIMARY KEY, pub TEXT);
 CREATE TABLE IF NOT EXISTS attestations(
-  id INTEGER PRIMARY KEY, sector TEXT, key_id TEXT, received_at TEXT, demo INTEGER, data TEXT);""")
+  id INTEGER PRIMARY KEY, sector TEXT, key_id TEXT, received_at TEXT, data TEXT);""")
 
 
 def key_id_for(pub: Ed25519PublicKey) -> str:
@@ -71,11 +70,11 @@ def operator_key() -> Ed25519PrivateKey:
     return _load_operator_key(str(db.data_dir() / "keys" / "operator.ed25519"))
 
 
-def register_key(conn, pub: Ed25519PublicKey, demo=False) -> str:
+def register_key(conn, pub: Ed25519PublicKey) -> str:
     _ensure_tables(conn)
     kid = key_id_for(pub)
-    conn.execute("INSERT OR REPLACE INTO operator_keys(key_id,pub,demo) VALUES(?,?,?)",
-                 (kid, pub.public_bytes(*_RAW).hex(), int(demo)))
+    conn.execute("INSERT OR REPLACE INTO operator_keys(key_id,pub) VALUES(?,?)",
+                 (kid, pub.public_bytes(*_RAW).hex()))
     conn.commit()
     return kid
 
@@ -152,7 +151,7 @@ def leaks(att: dict, forbidden=()) -> list[str]:
 
 
 def build(conn, scan_id: int, sector: str = "government") -> dict:
-    """Build + sign an attestation from the latest scan. Raises ValueError if the self-check fails."""
+    """Build + sign an attestation from the specified scan. Raises ValueError if the self-check fails."""
     if sector not in SECTORS:
         raise ValueError(f"sector must be one of {', '.join(SECTORS)}")
     scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
@@ -189,50 +188,31 @@ def self_check(conn, att: dict, scan_id: int, expected_root: str | None = None) 
             {"name": f"Signature verifies with {kid}", "ok": verify(att, conn)}]
 
 
-# ---- sector view (simulated attestations) ----
-_PROFILE = {  # sector: (operators, mean readiness, mean assets)
-    "power": (9, 28, 190), "telecom": (6, 33, 260), "government": (8, 41, 150),
-    "banking": (7, 52, 210), "transport": (4, 47, 120), "strategic": (3, 63, 90)}
-
-
-def demo_attestations(conn, seed: int = 26164) -> int:
-    """Replace demo data with simulated signed attestations for the 6 sectors. Ephemeral keys: private halves are discarded."""
+def record(conn, att: dict) -> int:
+    """Persist a verified, leak-free signed attestation for a recognized critical sector."""
     _ensure_tables(conn)
-    conn.execute("DELETE FROM attestations WHERE demo=1")
-    conn.execute("DELETE FROM operator_keys WHERE demo=1")
-    rnd, n = random.Random(seed), 0
-    for sector, (ops, base_readiness, size) in _PROFILE.items():
-        for i in range(ops):
-            key = Ed25519PrivateKey.generate()
-            total = max(20, int(rnd.gauss(size, size * .2)))
-            qv = int(total * min(.9, max(.2, rnd.gauss(1 - base_readiness / 120, .08))))
-            hndl = int(qv * min(.9, max(.15, rnd.gauss(.62 - base_readiness / 250, .07))))
-            mig = int(qv * rnd.uniform(.6, .85))
-            con = int((qv - mig) * rnd.uniform(.4, .8))
-            assets = {"total": total, "hndl_exposed": hndl, "quantum_vulnerable": qv, "safe_or_out_of_scope": total - qv}
-            verdicts = {"migrate": mig, "contain": con, "accept": total - mig - con}
-            body = {"schema": SCHEMA, "sector": sector, "scan_date": f"2026-09-{rnd.randint(1, 23):02d}",
-                    "coverage": {"planes": rnd.randint(5, 7), "files": rnd.randint(300, 4000)}, "assets": assets,
-                    "verdicts": verdicts, "readiness_index": 0, "hybrid_pq_count": int(qv * base_readiness / 600),
-                    "cbom_merkle_root": hashlib.sha256(f"demo-{sector}-{i}-{seed}".encode()).hexdigest(),
-                    "scanner": SCANNER}
-            body["readiness_index"] = max(0, min(100, round(readiness(assets, verdicts, body["coverage"]["planes"])
-                                                            + rnd.gauss(0, 3))))
-            att = sign(body, key)
-            register_key(conn, key.public_key(), demo=True)
-            conn.execute("INSERT INTO attestations(sector,key_id,received_at,demo,data) VALUES(?,?,?,1,?)",
-                         (sector, att["signature"]["key_id"], datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                          json.dumps(att)))
-            n += 1
+    if not verify(att, conn):
+        raise ValueError("attestation signature verification failed")
+    sector = att.get("sector")
+    if sector not in SECTORS:
+        raise ValueError(f"sector must be one of {', '.join(SECTORS)}")
+    found_leaks = leaks(att)
+    if found_leaks:
+        raise ValueError(f"attestation contains disallowed path/host/IP values: {found_leaks[0]}")
+    cur = conn.execute(
+        "INSERT INTO attestations(sector,key_id,received_at,data) VALUES(?,?,?,?)",
+        (sector, att["signature"]["key_id"],
+         datetime.now(timezone.utc).isoformat(timespec="seconds"), json.dumps(att)),
+    )
     conn.commit()
-    return n
+    return cur.lastrowid
 
 
 def sector_view(conn) -> dict:
     _ensure_tables(conn)
-    rows = [(r["id"], r["demo"], json.loads(r["data"]))
-            for r in conn.execute("SELECT id,demo,data FROM attestations ORDER BY id")]
-    good = [(i, a) for i, _d, a in rows if verify(a, conn)]
+    rows = [(r["id"], json.loads(r["data"]))
+            for r in conn.execute("SELECT id,data FROM attestations ORDER BY id")]
+    good = [(i, a) for i, a in rows if verify(a, conn)]
     sectors = []
     for sid, name in SECTORS.items():
         mine = [a for _, a in good if a["sector"] == sid]
@@ -247,9 +227,8 @@ def sector_view(conn) -> dict:
                         "contain_share": round(100 * contain / tot) if tot else 0,
                         "hybrid": sum(a["hybrid_pq_count"] for a in mine),
                         "wave": 1 if idx < 35 else 2 if idx < 55 else 3})
-    sectors.sort(key=lambda s: -s["hndl_exposed"])  # sector table sorted by exposed assets (Task B3)
-    return {"demo": any(d for _, d, _ in rows),
-            "kpi": {"attestations": len(good), "rejected": len(rows) - len(good), "sectors": len(sectors),
+    sectors.sort(key=lambda s: -s["hndl_exposed"])
+    return {"kpi": {"attestations": len(good), "rejected": len(rows) - len(good), "sectors": len(sectors),
                     "hndl_exposed": sum(s["hndl_exposed"] for s in sectors),
                     "leaks": sum(len(leaks(a)) for _, a in good)},
             "sectors": sectors,

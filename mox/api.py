@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -35,16 +36,147 @@ from .fixers import flow
 from .score import DEFAULTS, exposed
 
 DIST = ROOT / "web" / "dist"
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
 
 def _cookie_secure() -> bool:
     return os.environ.get("MOX_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
 
 
+def _cors_origins() -> list[str]:
+    raw = os.environ.get("MOX_CORS_ORIGINS", "").strip()
+    if raw:
+        return [o.strip() for o in raw.split(",") if o.strip()]
+    return [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ]
+
+
+def _max_upload_bytes() -> int:
+    raw = os.environ.get("MOX_MAX_UPLOAD_MB", "100").strip()
+    try:
+        mb = max(1, int(raw))
+    except ValueError:
+        mb = 100
+    return mb * 1024 * 1024
+
+
 def _safe_filename(raw_name: str | None, fallback: str = "patched-file.txt") -> str:
     base = Path(raw_name).name if raw_name else fallback
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
     return cleaned[:120] or fallback
+
+
+def _cleanup_dir(path: Path):
+    def _rm():
+        shutil.rmtree(path, ignore_errors=True)
+    return _rm
+
+
+async def _write_upload_chunked(upload: UploadFile, dest_file: Path, remaining_budget: int) -> int:
+    """Stream an UploadFile directly to disk in 1 MB chunks, enforcing remaining_budget."""
+    written = 0
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with dest_file.open("wb") as out:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > remaining_budget:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload exceeds maximum allowed size ({_max_upload_bytes() // (1024 * 1024)} MB)",
+                    )
+                out.write(chunk)
+    except Exception:
+        dest_file.unlink(missing_ok=True)
+        raise
+    return written
+
+
+async def _stream_upload(kind: str, files: list[UploadFile]) -> source.Resolved:
+    """Persist uploaded files directly to a temp directory without buffering whole files in RAM."""
+    if not files:
+        raise source.SourceError("no file was uploaded")
+
+    names = [f.filename or "upload" for f in files]
+    if not kind or kind == "auto":
+        if len(files) == 1 and names[0].lower().endswith(".tar"):
+            kind = "container"
+        elif len(files) == 1 and names[0].lower().endswith(extract.ARCHIVE_SUFFIXES):
+            kind = "archive"
+        else:
+            kind = "artefacts"
+
+    if kind not in source.ARCHIVE_KINDS:
+        raise source.SourceError(f"unknown upload source: {kind}")
+
+    dest = Path(tempfile.mkdtemp(prefix="mox-upload-"))
+    cleanup = _cleanup_dir(dest)
+    budget = _max_upload_bytes()
+
+    try:
+        if kind == "archive":
+            if len(files) != 1:
+                raise source.SourceError("upload exactly one archive")
+            name = names[0]
+            if not name.lower().endswith(extract.ARCHIVE_SUFFIXES):
+                raise source.SourceError(f"unsupported archive type: {name}")
+            tmp_archive = dest / f"_upload_{_safe_filename(name, 'archive.zip')}"
+            await _write_upload_chunked(files[0], tmp_archive, budget)
+            try:
+                extract.extract(tmp_archive, dest)
+            finally:
+                tmp_archive.unlink(missing_ok=True)
+        elif kind == "container":
+            if len(files) != 1:
+                raise source.SourceError("upload exactly one container image (docker save .tar)")
+            name = names[0]
+            if not name.lower().endswith(".tar"):
+                raise source.SourceError(f"a container image must be a docker save .tar, not: {name}")
+            target = dest / _safe_filename(name, "image.tar")
+            await _write_upload_chunked(files[0], target, budget)
+        elif kind == "artefacts":
+            for f, name in zip(files, names):
+                target = dest / Path(name).name
+                budget -= await _write_upload_chunked(f, target, budget)
+        else:  # folder: preserve safe relative paths without ../
+            dest_resolved = dest.resolve()
+            for f, name in zip(files, names):
+                norm = name.replace("\\", "/").strip("/")
+                parts = [p for p in norm.split("/") if p and p not in (".", "..")]
+                if not parts:
+                    continue
+                target_file = (dest / Path(*parts)).resolve()
+                if dest_resolved not in target_file.parents and target_file != dest_resolved:
+                    continue
+                budget -= await _write_upload_chunked(f, target_file, budget)
+    except Exception:
+        cleanup()
+        raise
+
+    scan_path = dest
+    children = [p for p in dest.iterdir() if p.is_dir()]
+    if kind == "folder" and len(children) == 1 and not any(p.is_file() for p in dest.iterdir()):
+        scan_path = children[0]
+        ref = children[0].name
+    elif kind == "folder":
+        ref = names[0].replace("\\", "/").strip("/").split("/")[0] if names else "Uploaded folder"
+    elif kind in ("archive", "container"):
+        ref = Path(names[0]).name
+    else:
+        ref = ", ".join(Path(n).name for n in names[:3])
+        if len(names) > 3:
+            ref += f" (+{len(names) - 3} more)"
+
+    return source.Resolved(scan_path, cleanup, {"source_kind": kind, "source_ref": ref})
 
 
 def _conn():
@@ -381,14 +513,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:8000",
-            "http://localhost:8000",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:3000",
-            "http://localhost:3000",
-        ],
+        allow_origins=_cors_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -677,8 +802,7 @@ def create_app() -> FastAPI:
         conn: sqlite3.Connection = Depends(_conn),
     ):
         try:
-            payload = [(f.filename or "upload", await f.read()) for f in files]
-            resolved = source.from_upload(kind, payload)
+            resolved = await _stream_upload(kind, files)
         except (extract.UnsafeArchive, source.SourceError) as e:
             raise HTTPException(400, str(e))
         plane_list = [p for p in planes.split(",") if p] or None
@@ -1350,4 +1474,6 @@ def create_app() -> FastAPI:
 
 def serve(port: int = 8000):
     import uvicorn
-    uvicorn.run(create_app(), host="127.0.0.1", port=port)
+
+    host = os.environ.get("MOX_HOST", "127.0.0.1")
+    uvicorn.run(create_app(), host=host, port=port, log_level="info")

@@ -1,12 +1,14 @@
 """End-to-end test per Scan-page source kind (docs/MOX_V2_BUILD_PLAN.md Phase 2, D1), through the real
 API: folder, git (local + remote), archive upload, container upload, artefacts upload, live TLS (single
 + multiple endpoints, RFC1918 default-allow, public-host authorisation)."""
+from pathlib import Path
 import socket
 import subprocess
 import threading
 import zipfile
 
-from mox import db, demo_tls
+from mox import db
+import tls_helper
 from test_phase10 import client, _wait  # noqa: F401  (fixture reuse)
 
 
@@ -38,20 +40,49 @@ def test_git_local_source_records_commit(client, tmp_path):
     assert any("commit" in a["detail"] for a in audit if a["action"] == "scan")
 
 
-def test_git_remote_source_requires_authorisation(client, tmp_path):
+def test_git_remote_file_scheme_blocked_even_when_authorised(client, tmp_path):
     repo = _init_repo(tmp_path / "repo")
-    r = client.post("/api/scans/start", json={"source": "git", "git_remote": f"file://{repo}",
-                                              "git_authorized": False})
-    assert r.status_code == 400 and "authoris" in r.json()["detail"]
+    r = client.post("/api/scans/start", json={
+        "source": "git",
+        "git_remote": f"file://{repo}",
+        "git_authorized": True,
+    })
+    assert r.status_code == 400 and "scheme" in r.json()["detail"].lower()
 
 
-def test_git_remote_source_clones_when_authorised(client, tmp_path):
-    repo = _init_repo(tmp_path / "repo")
+def test_git_remote_source_requires_authorisation(client):
+    r = client.post("/api/scans/start", json={
+        "source": "git",
+        "git_remote": "https://example.invalid/org/repo.git",
+        "git_authorized": False,
+    })
+    assert r.status_code == 400 and "authoris" in r.json()["detail"].lower()
+
+
+def test_git_remote_source_clones_when_authorised(client, monkeypatch):
+    fake_sha = "a" * 40
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            dest = Path(cmd[-1])
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "hash.py").write_text("import hashlib\nhashlib.md5(b'x')\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_sha + "\n", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
     net_before = client.get("/api/netstat").json()["outbound"]
-    r = client.post("/api/scans/start", json={"source": "git", "git_remote": f"file://{repo}",
-                                              "git_authorized": True})
+    r = client.post("/api/scans/start", json={
+        "source": "git",
+        "git_remote": "https://example.invalid/org/repo.git",
+        "git_authorized": True,
+    })
     st = _wait(client, r.json()["id"], lambda s: not s["running"])
     assert st["state"] == "done" and st["result"]["findings"] > 0
+    assert st["source_meta"]["commit"] == fake_sha
     net_after = client.get("/api/netstat").json()["outbound"]
     assert net_after == net_before + 1  # the clone is counted (AGENTS.md air-gap)
 
@@ -100,15 +131,15 @@ def test_artefacts_source_end_to_end(client, tmp_path):
 
 def test_live_tls_only_source_with_multiple_endpoints_reports_partial(client, demo_dir):
     """One endpoint up, one refused: the scan finishes and TLS is reported "partial", never "failed"."""
-    server = demo_tls.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key", port=0)
+    server = tls_helper.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key", port=0)
     up_port = server.getsockname()[1]
-    threading.Thread(target=demo_tls.serve_forever, args=(server,), daemon=True).start()
+    threading.Thread(target=tls_helper.serve_forever, args=(server,), daemon=True).start()
     with socket.socket() as srv:  # a closed port: this endpoint must fail without killing the scan
         srv.bind(("127.0.0.1", 0))
         closed_port = srv.getsockname()[1]
     try:
         r = client.post("/api/scans/start", json={"source": "tls",
-                                                   "probes": [f"127.0.0.1:{up_port}", f"127.0.0.1:{closed_port}"]})
+                                                  "probes": [f"127.0.0.1:{up_port}", f"127.0.0.1:{closed_port}"]})
         st = _wait(client, r.json()["id"], lambda s: not s["running"])
     finally:
         server.close()
@@ -129,9 +160,9 @@ def test_public_tls_endpoint_needs_authorisation(client):
 
 
 def test_loopback_tls_endpoint_needs_no_authorisation(client, demo_dir):
-    server = demo_tls.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key", port=0)
+    server = tls_helper.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key", port=0)
     port = server.getsockname()[1]
-    threading.Thread(target=demo_tls.serve_forever, args=(server,), daemon=True).start()
+    threading.Thread(target=tls_helper.serve_forever, args=(server,), daemon=True).start()
     try:
         r = client.post("/api/scans/start", json={"source": "tls", "probes": [f"127.0.0.1:{port}"]})
         st = _wait(client, r.json()["id"], lambda s: not s["running"])

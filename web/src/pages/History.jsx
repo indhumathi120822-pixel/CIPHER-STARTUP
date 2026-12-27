@@ -121,39 +121,6 @@ export default function History({
   const downloadFile = async (url, filename) => {
     try {
       if (showToast) showToast(`Downloading ${filename}…`);
-      if (api.isDemoActive && api.isDemoActive()) {
-        let content = "";
-        let mime = "application/json";
-        if (filename.endsWith(".json")) {
-          const cbomRes = await api.cbom(selectedScanId);
-          content = JSON.stringify(cbomRes?.bom || {}, null, 2);
-        } else {
-          content = `MOX Enterprise Cryptography Discovery & Compliance Report
-Target: demo_target (Enterprise Demo)
-Status: DEMO REPORT
-Files Scanned: 23
-Cryptographic Assets: 26
-Quantum-Vulnerable Assets: 10
-Readiness Score: 73/100
-Air-Gap Assurance: 0 outbound connections
-Generated: ${new Date().toISOString()}
-Standards: NIST SP 800-131A Rev.2, IR 8547 (draft), FIPS 203/204/205
-`;
-          mime = "text/plain";
-          filename = filename.replace(/\.pdf$/i, ".txt");
-        }
-        const blob = new Blob([content], { type: mime });
-        const objUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = objUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(objUrl);
-        if (showToast) showToast(`${filename} downloaded`);
-        return;
-      }
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error("Download failed");
       const blob = await res.blob();
@@ -226,112 +193,114 @@ Standards: NIST SP 800-131A Rev.2, IR 8547 (draft), FIPS 203/204/205
           <>
             <div style={{ overflowX: "auto" }}>
               <table className="tbl-fixed">
-              <thead>
-                <tr>
-                  <th style={{ width: "70px" }}>Scan</th>
-                  <th style={{ width: "130px" }}>Project</th>
-                  <th style={{ width: "200px" }}>Target</th>
-                  <th style={{ width: "135px" }}>Date</th>
-                  <th style={{ width: "65px" }}>Files</th>
-                  <th style={{ width: "75px" }}>Findings</th>
-                  <th style={{ width: "65px" }}>Assets</th>
-                  <th style={{ width: "80px" }}>QV Assets</th>
-                  <th style={{ width: "75px" }}>Critical</th>
-                  <th style={{ width: "75px" }}>Duration</th>
-                  <th style={{ width: "185px" }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {historyList
-                  .slice((Math.min(page, Math.max(1, Math.ceil(historyList.length / pageSize))) - 1) * pageSize, Math.min(page, Math.max(1, Math.ceil(historyList.length / pageSize))) * pageSize)
-                  .map((s) => {
-                    const isSelected = s.id === selectedScanId;
-                    const dur = s.duration !== undefined ? `${Number(s.duration).toFixed(3)}s` : `${Number(s.seconds || 0).toFixed(3)}s`;
-
-                    return (
-                      <tr key={s.id} style={isSelected ? { background: "rgba(14, 165, 201, 0.05)" } : undefined}>
-                        <td>
-                          <b>#{s.id}</b>
-                          {isSelected && (
-                            <span
-                              className="pill"
-                              style={{
-                                marginLeft: "6px",
-                                background: "rgba(14, 165, 201, 0.15)",
-                                color: "#0B7C99",
-                                fontSize: "10.5px",
-                                fontWeight: 700,
-                              }}
-                            >
-                              ACTIVE
+                <thead>
+                  <tr>
+                    <th style={{ width: "70px" }}>Scan</th>
+                    <th style={{ width: "130px" }}>Project</th>
+                    <th style={{ width: "200px" }}>Target</th>
+                    <th style={{ width: "135px" }}>Date</th>
+                    <th style={{ width: "65px" }}>Files</th>
+                    <th style={{ width: "75px" }}>Findings</th>
+                    <th style={{ width: "65px" }}>Assets</th>
+                    <th style={{ width: "80px" }}>QV Assets</th>
+                    <th style={{ width: "75px" }}>Critical</th>
+                    <th style={{ width: "75px" }}>Duration</th>
+                    <th style={{ width: "185px" }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyList
+                    .slice(
+                      (Math.min(page, Math.max(1, Math.ceil(historyList.length / pageSize))) - 1) * pageSize,
+                      Math.min(page, Math.max(1, Math.ceil(historyList.length / pageSize))) * pageSize
+                    )
+                    .map((s) => {
+                      const isSelected = s.id === selectedScanId;
+                      const dur = s.duration !== undefined ? `${Number(s.duration).toFixed(3)}s` : `${Number(s.seconds || 0).toFixed(3)}s`;
+                      return (
+                        <tr key={s.id} style={isSelected ? { background: "rgba(14, 165, 201, 0.05)" } : undefined}>
+                          <td>
+                            <b>#{s.id}</b>
+                            {isSelected && (
+                              <span
+                                className="pill"
+                                style={{
+                                  marginLeft: "6px",
+                                  background: "rgba(14, 165, 201, 0.15)",
+                                  color: "#0B7C99",
+                                  fontSize: "10.5px",
+                                  fontWeight: 700,
+                                }}
+                              >
+                                ACTIVE
+                              </span>
+                            )}
+                          </td>
+                          <td className="cell-ellipsis" title={s.project_name || "Default project"}>
+                            <b>{s.project_name || "Default project"}</b>
+                          </td>
+                          <td className="mono cell-ellipsis" style={{ fontSize: "12px" }} title={s.target}>
+                            {s.target}
+                          </td>
+                          <td className="cell-ellipsis" style={{ fontSize: "12px" }} title={formatDate(s.started_at || s.date)}>
+                            {formatDate(s.started_at || s.date)}
+                          </td>
+                          <td>{s.files ?? s.files_scanned ?? "—"}</td>
+                          <td>
+                            <span className="pill p3">{s.findings ?? s.findings_count ?? 0}</span>
+                          </td>
+                          <td>
+                            <b>{s.assets_count ?? "—"}</b>
+                          </td>
+                          <td>
+                            <span className={`pill ${s.qv_count > 0 ? "p1" : "p4"}`}>
+                              {s.qv_count ?? 0}
                             </span>
-                          )}
-                        </td>
-                        <td className="cell-ellipsis" title={s.project_name || "Default project"}>
-                          <b>{s.project_name || "Default project"}</b>
-                        </td>
-                        <td className="mono cell-ellipsis" style={{ fontSize: "12px" }} title={s.target}>
-                          {s.target}
-                        </td>
-                        <td className="cell-ellipsis" style={{ fontSize: "12px" }} title={formatDate(s.started_at || s.date)}>
-                          {formatDate(s.started_at || s.date)}
-                        </td>
-                        <td>{s.files ?? s.files_scanned ?? "—"}</td>
-                        <td>
-                          <span className="pill p3">{s.findings ?? s.findings_count ?? 0}</span>
-                        </td>
-                        <td>
-                          <b>{s.assets_count ?? "—"}</b>
-                        </td>
-                        <td>
-                          <span className={`pill ${s.qv_count > 0 ? "p1" : "p4"}`}>
-                            {s.qv_count ?? 0}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`pill ${s.critical_count > 0 ? "p1" : "p4"}`}>
-                            {s.critical_count ?? 0}
-                          </span>
-                        </td>
-                        <td className="mono" style={{ fontSize: "12px" }}>{dur}</td>
-                        <td>
-                          <div className="row" style={{ gap: "6px" }}>
-                            <button
-                              className={`btn ${isSelected ? "pri" : ""}`}
-                              style={{ padding: "4px 8px", fontSize: "11.5px" }}
-                              onClick={() => {
-                                if (onSelectScan) onSelectScan(s.id);
-                                if (onNavigate) onNavigate("dash");
-                              }}
-                              title="Open this scan in Dashboard and all views"
-                            >
-                              Open
-                            </button>
-                            <button
-                              className="btn"
-                              style={{ padding: "4px 8px", fontSize: "11.5px" }}
-                              onClick={() => handleOpenCompare(s)}
-                              title="Compare with previous project scan"
-                            >
-                              <GitCompare size={12} /> Compare
-                            </button>
-                            <button
-                              className="btn"
-                              style={{ padding: "4px 8px", fontSize: "11.5px", color: "var(--p1)" }}
-                              onClick={() => setScanToDelete(s)}
-                              title="Delete scan"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-              </tbody>
-            </table>
-          </div>
-          {Math.ceil(historyList.length / pageSize) > 1 && (
+                          </td>
+                          <td>
+                            <span className={`pill ${s.critical_count > 0 ? "p1" : "p4"}`}>
+                              {s.critical_count ?? 0}
+                            </span>
+                          </td>
+                          <td className="mono" style={{ fontSize: "12px" }}>{dur}</td>
+                          <td>
+                            <div className="row" style={{ gap: "6px" }}>
+                              <button
+                                className={`btn ${isSelected ? "pri" : ""}`}
+                                style={{ padding: "4px 8px", fontSize: "11.5px" }}
+                                onClick={() => {
+                                  if (onSelectScan) onSelectScan(s.id);
+                                  if (onNavigate) onNavigate("dash");
+                                }}
+                                title="Open this scan in Dashboard and all views"
+                              >
+                                Open
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "4px 8px", fontSize: "11.5px" }}
+                                onClick={() => handleOpenCompare(s)}
+                                title="Compare with previous project scan"
+                              >
+                                <GitCompare size={12} /> Compare
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "4px 8px", fontSize: "11.5px", color: "var(--p1)" }}
+                                onClick={() => setScanToDelete(s)}
+                                title="Delete scan"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+            {Math.ceil(historyList.length / pageSize) > 1 && (
               <div className="pagination">
                 <span>
                   Showing {(Math.min(page, Math.ceil(historyList.length / pageSize)) - 1) * pageSize + 1}–{Math.min(Math.min(page, Math.ceil(historyList.length / pageSize)) * pageSize, historyList.length)} of {historyList.length} scans
@@ -369,7 +338,7 @@ Standards: NIST SP 800-131A Rev.2, IR 8547 (draft), FIPS 203/204/205
           <h3 style={{ margin: 0 }}>
             Audit log{" "}
             <span className="rt" style={{ marginLeft: "auto" }}>
-              Every action logged under local-analyst
+              Every action logged under authenticated user
             </span>
           </h3>
         </div>
@@ -394,7 +363,7 @@ Standards: NIST SP 800-131A Rev.2, IR 8547 (draft), FIPS 203/204/205
                     {a.ts ? a.ts.slice(0, 19).replace("T", " ") : "—"}
                   </td>
                   <td>
-                    <span className="pill cyp">{a.actor || "local-analyst"}</span>
+                    <span className="pill cyp">{a.actor || "system"}</span>
                   </td>
                   <td className="cell-ellipsis">
                     <b>{a.action}</b>

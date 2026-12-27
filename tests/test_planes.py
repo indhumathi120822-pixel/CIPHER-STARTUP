@@ -5,8 +5,9 @@ import threading
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization as ser
 
-from mox import db, demo_tls, scanner
+from mox import db, scanner
 
+import tls_helper
 from conftest import scan_files
 
 
@@ -105,10 +106,10 @@ def test_containers_plane_tagged(scan_demo):
 
 
 def test_all_seven_planes_with_probe(demo_dir):
-    server = demo_tls.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key",
-                                  port=0)
+    server = tls_helper.make_server(demo_dir / "certs" / "api-gw.crt", demo_dir / "certs" / "api-gw.key",
+                                    port=0)
     port = server.getsockname()[1]
-    threading.Thread(target=demo_tls.serve_forever, args=(server,), daemon=True).start()
+    threading.Thread(target=tls_helper.serve_forever, args=(server,), daemon=True).start()
     try:
         s = scanner.scan(demo_dir, probe=f"127.0.0.1:{port}")
     finally:

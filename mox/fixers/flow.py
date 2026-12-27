@@ -36,8 +36,10 @@ def _target(conn, finding_id):
     row = conn.execute("SELECT content FROM scan_files WHERE scan_id=? AND path=?", (f["scan_id"], f["file"])).fetchone()
     if row and row["content"] is not None:
         from .. import db
-        cache_dir = db.data_dir() / "scan_cache" / str(f["scan_id"])
-        cached_file = cache_dir / f["file"]
+        cache_dir = (db.data_dir() / "scan_cache" / str(f["scan_id"])).resolve()
+        cached_file = (cache_dir / f["file"]).resolve()
+        if cache_dir not in cached_file.parents:
+            raise FixError("file path escapes scan cache", 400)
         cached_file.parent.mkdir(parents=True, exist_ok=True)
         if not cached_file.is_file():
             cached_file.write_text(row["content"], encoding="utf-8")
@@ -73,7 +75,8 @@ def preview(conn, finding_id: int, actor: str) -> dict:
     data = {"scan_id": f["scan_id"], "algorithm": f["algorithm"], "line": f["line"], "key_size": f["key_size"], "src_sha": _sha(old.encode()),
             "lines_changed": changed, "old": old, "new": new,
             "claims": claims(f, new)}  # what the patched file would do, shown before approval
-    _trail(data, f"finding F-{f['id']:04d} opened · {f['algorithm']}{f' {f['key_size']}' if f['key_size'] else ''}")
+    size_label = f" {f['key_size']}" if f["key_size"] else ""
+    _trail(data, f"finding F-{f['id']:04d} opened · {f['algorithm']}{size_label}")
     _trail(data, f"patch generated · {changed} changed lines")
     cur = conn.execute("INSERT INTO fixes(finding_id,file,status,diff,backup,created_at,data) VALUES(?,?,?,?,?,?,?)",
                        (finding_id, f["file"], "previewed", diff, None, _now(), json.dumps(data)))
@@ -167,7 +170,7 @@ def candidates(conn) -> list[dict]:
             _, _, path = _target(conn, f["id"])
             if fix_text(f, path.read_text(encoding="utf-8")) is None:
                 continue
-        except (FixError, UnicodeDecodeError):
+        except (FixError, UnicodeDecodeError, OSError):
             continue
         out.append({k: f[k] for k in ("id", "algorithm", "key_size", "file", "line", "evidence", "nist_now")})
     return out

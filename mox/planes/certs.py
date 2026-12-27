@@ -19,12 +19,18 @@ EXTS = {".pem", ".crt", ".cer", ".der", ".key", ".p12", ".pfx", ".p8", ".pub"}
 P12_PASSWORDS = (None, b"", b"changeit", b"password")
 _PEM = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re.S)
 _PQC_OIDS = {
+    # Legacy IBM CRYSTALS-Dilithium draft OIDs
     "1.3.6.1.4.1.2.267.12.4.4": ("ML-DSA", 44),
     "1.3.6.1.4.1.2.267.12.6.5": ("ML-DSA", 65),
     "1.3.6.1.4.1.2.267.12.8.7": ("ML-DSA", 87),
+    # NIST FIPS 204 ML-DSA & Hash-ML-DSA
     "2.16.840.1.101.3.4.3.17": ("ML-DSA", 44),
     "2.16.840.1.101.3.4.3.18": ("ML-DSA", 65),
     "2.16.840.1.101.3.4.3.19": ("ML-DSA", 87),
+    "2.16.840.1.101.3.4.3.32": ("ML-DSA", 44),
+    "2.16.840.1.101.3.4.3.33": ("ML-DSA", 65),
+    "2.16.840.1.101.3.4.3.34": ("ML-DSA", 87),
+    # NIST FIPS 205 SLH-DSA (pure)
     "2.16.840.1.101.3.4.3.20": ("SLH-DSA", 128),
     "2.16.840.1.101.3.4.3.21": ("SLH-DSA", 128),
     "2.16.840.1.101.3.4.3.22": ("SLH-DSA", 192),
@@ -37,9 +43,27 @@ _PQC_OIDS = {
     "2.16.840.1.101.3.4.3.29": ("SLH-DSA", 192),
     "2.16.840.1.101.3.4.3.30": ("SLH-DSA", 256),
     "2.16.840.1.101.3.4.3.31": ("SLH-DSA", 256),
+    # NIST FIPS 205 Hash-SLH-DSA (pre-hash)
+    "2.16.840.1.101.3.4.3.35": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.36": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.37": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.38": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.39": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.40": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.41": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.42": ("SLH-DSA", 128),
+    "2.16.840.1.101.3.4.3.43": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.44": ("SLH-DSA", 192),
+    "2.16.840.1.101.3.4.3.45": ("SLH-DSA", 256),
+    "2.16.840.1.101.3.4.3.46": ("SLH-DSA", 256),
+    # NIST FIPS 203 ML-KEM
     "2.16.840.1.101.3.4.4.1": ("ML-KEM", 512),
     "2.16.840.1.101.3.4.4.2": ("ML-KEM", 768),
     "2.16.840.1.101.3.4.4.3": ("ML-KEM", 1024),
+    # RFC 8708 HSS/LMS & IETF PKIX XMSS / XMSS^MT (NIST SP 800-208)
+    "1.2.840.113549.1.9.16.3.17": ("LMS", 256),
+    "1.3.6.1.5.5.7.6.34": ("XMSS", 256),
+    "1.3.6.1.5.5.7.6.35": ("XMSS", 256),
 }
 
 
@@ -97,8 +121,10 @@ def _pub_info(pub):
         return "DSA", pub.key_size, None
     if isinstance(pub, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
         return "EdDSA", 256 if isinstance(pub, ed25519.Ed25519PublicKey) else 456, None
-    if isinstance(pub, (x25519.X25519PublicKey, x448.X448PublicKey)):
+    if isinstance(pub, x25519.X25519PublicKey):
         return "X25519", 256, None
+    if isinstance(pub, x448.X448PublicKey):
+        return "X448", 448, None
     return type(pub).__name__, None, None
 
 
