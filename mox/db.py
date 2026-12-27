@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-
 DEFAULT_PROJECT = "Default project"
 
 SCHEMA = """
@@ -23,21 +22,30 @@ CREATE INDEX IF NOT EXISTS ix_findings_scan ON findings(scan_id);
 CREATE TABLE IF NOT EXISTS assets(
   id INTEGER PRIMARY KEY, scan_id INTEGER, label TEXT, algorithm TEXT, key_size INTEGER,
   fingerprint TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS ix_assets_scan ON assets(scan_id);
 CREATE TABLE IF NOT EXISTS asset_locations(
   id INTEGER PRIMARY KEY, asset_id INTEGER REFERENCES assets(id), finding_id INTEGER REFERENCES findings(id));
+CREATE INDEX IF NOT EXISTS ix_asset_loc_asset ON asset_locations(asset_id);
+CREATE INDEX IF NOT EXISTS ix_asset_loc_finding ON asset_locations(finding_id);
 CREATE TABLE IF NOT EXISTS fixes(
   id INTEGER PRIMARY KEY, finding_id INTEGER, file TEXT, status TEXT, diff TEXT, backup TEXT,
   created_at TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS ix_fixes_finding ON fixes(finding_id);
 CREATE TABLE IF NOT EXISTS scan_files(
   scan_id INTEGER, path TEXT, content TEXT, is_binary INTEGER,
   PRIMARY KEY(scan_id, path));
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, ts TEXT, actor TEXT, action TEXT, detail TEXT);
+CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit(ts);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS overrides(
   asset_key TEXT PRIMARY KEY, x INTEGER, criticality INTEGER, priority TEXT, owner TEXT, status TEXT, notes TEXT);
 CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw_hash TEXT, role TEXT, created_at TEXT);
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE, pw_hash TEXT, role TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT);
+CREATE TABLE IF NOT EXISTS revoked_tokens(
+  jti TEXT PRIMARY KEY, exp INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_revoked_exp ON revoked_tokens(exp);
 """
 
 
@@ -54,10 +62,13 @@ def connect(path=None, check_same_thread=True) -> sqlite3.Connection:
     different threadpool threads; such a connection is still used by one request at a time."""
     p = Path(path) if path else db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(p, check_same_thread=check_same_thread)
+    conn = sqlite3.connect(p, check_same_thread=check_same_thread, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}
     if "stages" not in cols:
         conn.execute("ALTER TABLE scans ADD COLUMN stages TEXT")  # phase 8: pipeline stage events (JSON)
@@ -72,10 +83,18 @@ def connect(path=None, check_same_thread=True) -> sqlite3.Connection:
         conn.execute("UPDATE scans SET project_id=? WHERE project_id IS NULL", (default_id,))
     if "source_ref" not in cols:
         conn.execute("ALTER TABLE scans ADD COLUMN source_ref TEXT")
+
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_scans_project ON scans(project_id)")
+
     override_cols = {r["name"] for r in conn.execute("PRAGMA table_info(overrides)")}
     for col, col_type in [("priority", "TEXT"), ("owner", "TEXT"), ("status", "TEXT"), ("notes", "TEXT")]:
         if col not in override_cols:
             conn.execute(f"ALTER TABLE overrides ADD COLUMN {col} {col_type}")
+
+    user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+    if "is_active" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+
     conn.commit()
     return conn
 

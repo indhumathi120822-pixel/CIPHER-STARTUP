@@ -11,11 +11,13 @@ export const PLANES = [
   ["tls", "Live TLS endpoint", "authorised host:port probe only"],
 ];
 
-export default function Sidebar({ currentPage, onNavigate, latestScan }) {
+export default function Sidebar({ currentPage, onNavigate, latestScan, role }) {
   const ranPlanes = new Set(
     latestScan?.coverage?.ran ||
-      (latestScan?.scan?.planes ? Object.keys(latestScan.scan.planes) : ["code", "dependencies", "binaries", "containers", "certificates", "configs"])
+      (latestScan?.scan?.planes ? Object.keys(latestScan.scan.planes) : [])
   );
+
+  const isAdmin = role === "admin";
 
   return (
     <aside>
@@ -73,17 +75,21 @@ export default function Sidebar({ currentPage, onNavigate, latestScan }) {
         History &amp; Reports
       </div>
 
-      <div className="sl" style={{ marginTop: "18px" }}>
-        ADMINISTRATION
-      </div>
+      {isAdmin && (
+        <>
+          <div className="sl" style={{ marginTop: "18px" }}>
+            ADMINISTRATION
+          </div>
 
-      <div
-        className={`ni ${currentPage === "users" ? "on" : ""}`}
-        onClick={() => onNavigate("users")}
-      >
-        <Users size={16} />
-        Users &amp; Roles
-      </div>
+          <div
+            className={`ni ${currentPage === "users" ? "on" : ""}`}
+            onClick={() => onNavigate("users")}
+          >
+            <Users size={16} />
+            Users &amp; Roles
+          </div>
+        </>
+      )}
 
       <div className="eng">
         <div style={{ fontWeight: 600, color: "#C9D6E3", marginBottom: "6px" }}>

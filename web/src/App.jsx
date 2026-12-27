@@ -396,6 +396,7 @@ export default function App() {
           currentPage={currentPage}
           onNavigate={handleNavigate}
           latestScan={latestScan}
+          role={user?.role}
         />
       )}
 

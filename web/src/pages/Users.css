@@ -130,7 +130,8 @@
 
 .users-create-panel input,
 .users-create-panel select,
-.users-search {
+.users-search,
+.users-reset-controls input {
   width: 100%;
   box-sizing: border-box;
   background: #091525;
@@ -144,13 +145,15 @@
 
 .users-create-panel input:focus,
 .users-create-panel select:focus,
-.users-search:focus {
+.users-search:focus,
+.users-reset-controls input:focus {
   border-color: #38bdf8;
   box-shadow: 0 0 0 2px #38bdf822;
 }
 
 .users-create-panel input::placeholder,
-.users-search::placeholder {
+.users-search::placeholder,
+.users-reset-controls input::placeholder {
   color: #64748b;
 }
 
@@ -187,6 +190,38 @@
   margin-bottom: 16px;
 }
 
+.users-table-error {
+  margin-top: 0;
+  margin-bottom: 14px;
+}
+
+.users-reset-panel {
+  background: #091525;
+  border: 1px solid #2a405b;
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.users-reset-info {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.users-reset-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.users-reset-controls input {
+  padding: 8px 10px;
+  flex: 1;
+}
+
 .users-table-wrap {
   width: 100%;
   overflow-x: auto;
@@ -219,6 +254,10 @@
   background: #17283d;
 }
 
+.users-row-disabled td {
+  opacity: 0.65;
+}
+
 .users-identity {
   display: flex;
   align-items: center;
@@ -244,13 +283,25 @@
   border-radius: 4px;
 }
 
-.users-role {
+.users-role,
+.users-role-select {
   display: inline-block;
   padding: 5px 9px;
   border-radius: 20px;
   text-transform: capitalize;
   font-size: 10px;
   font-weight: 700;
+  border: 1px solid transparent;
+}
+
+.users-role-select {
+  cursor: pointer;
+  outline: none;
+}
+
+.users-role-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
 }
 
 .users-role-admin {
@@ -266,6 +317,69 @@
 .users-role-viewer {
   background: #26334a;
   color: #bfdbfe;
+}
+
+.users-status {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 20px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.users-status-active {
+  background: #173b35;
+  color: #86efac;
+}
+
+.users-status-disabled {
+  background: #3f2222;
+  color: #fca5a5;
+}
+
+.users-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.users-btn {
+  background: #142338;
+  border: 1px solid #2a405b;
+  color: #e2e8f0;
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.users-btn:hover:not(:disabled) {
+  background: #1d3552;
+}
+
+.users-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.users-btn-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+.users-btn-primary:hover:not(:disabled) {
+  background: #0369a1;
+}
+
+.users-btn-danger {
+  border-color: #7f1d1d;
+  color: #fca5a5;
+}
+
+.users-btn-danger:hover:not(:disabled) {
+  background: #451a1a;
 }
 
 .users-message {
@@ -348,5 +462,10 @@
 
   .users-panel {
     padding: 15px;
+  }
+
+  .users-reset-controls {
+    flex-direction: column;
+    align-items: stretch;
   }
 }

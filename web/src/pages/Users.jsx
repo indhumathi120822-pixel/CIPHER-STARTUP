@@ -6,27 +6,36 @@ export default function Users({ currentUser, showToast }) {
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState("");
+  const [tableError, setTableError] = useState("");
   const [search, setSearch] = useState("");
-
   const [form, setForm] = useState({
     username: "",
     password: "",
     role: "analyst"
   });
 
+  // Inline password reset & delete confirmation state (no native dialogs)
+  const [resetTarget, setResetTarget] = useState(null);
+  const [resetPassword, setResetPassword] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+
   const isAdmin = currentUser?.role === "admin";
+
+  const isActiveUser = (item) =>
+    item.is_active !== false && item.is_active !== 0;
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
-    setError("");
+    setTableError("");
 
     try {
       const result = await api.users();
       setUsers(Array.isArray(result) ? result : []);
     } catch (err) {
       console.error("Unable to load users:", err);
-      setError(
+      setTableError(
         err.message || "Unable to load users. Please try again."
       );
     } finally {
@@ -94,7 +103,6 @@ export default function Users({ currentUser, showToast }) {
       }
     } catch (err) {
       console.error("User creation failed:", err);
-
       setError(
         err.message || "Unable to create user. Please try again."
       );
@@ -103,11 +111,111 @@ export default function Users({ currentUser, showToast }) {
     }
   };
 
-  const filteredUsers = users.filter((item) =>
-    `${item.username} ${item.role}`
+  const handleRoleChange = async (item, newRole) => {
+    if (newRole === item.role) return;
+    setBusyId(item.id);
+    setTableError("");
+
+    try {
+      await api.updateUser(item.id, { role: newRole });
+      await loadUsers();
+      if (showToast) {
+        showToast(`Updated role for ${item.username} to ${newRole}.`);
+      }
+    } catch (err) {
+      console.error("Role update failed:", err);
+      setTableError(err.message || "Unable to update user role.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleActive = async (item) => {
+    const nextActive = !isActiveUser(item);
+    setBusyId(item.id);
+    setTableError("");
+
+    try {
+      await api.updateUser(item.id, { is_active: nextActive });
+      await loadUsers();
+      if (showToast) {
+        showToast(
+          nextActive
+            ? `Enabled account ${item.username}.`
+            : `Disabled account ${item.username}.`
+        );
+      }
+    } catch (err) {
+      console.error("Status toggle failed:", err);
+      setTableError(err.message || "Unable to update account status.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOpenReset = (item) => {
+    setResetTarget(item);
+    setResetPassword("");
+    setConfirmDeleteId(null);
+    setTableError("");
+  };
+
+  const handleResetPasswordSubmit = async (event) => {
+    event.preventDefault();
+    if (!resetTarget) return;
+
+    if (resetPassword.length < 8 || resetPassword.length > 128) {
+      setTableError("New password must be between 8 and 128 characters.");
+      return;
+    }
+
+    setBusyId(resetTarget.id);
+    setTableError("");
+
+    try {
+      await api.resetUserPassword(resetTarget.id, resetPassword);
+      if (showToast) {
+        showToast(`Password reset for ${resetTarget.username}.`);
+      }
+      setResetTarget(null);
+      setResetPassword("");
+    } catch (err) {
+      console.error("Password reset failed:", err);
+      setTableError(err.message || "Unable to reset password.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteUser = async (item) => {
+    setBusyId(item.id);
+    setTableError("");
+
+    try {
+      await api.deleteUser(item.id);
+      setConfirmDeleteId(null);
+      if (resetTarget?.id === item.id) {
+        setResetTarget(null);
+        setResetPassword("");
+      }
+      await loadUsers();
+      if (showToast) {
+        showToast(`Deleted user ${item.username}.`);
+      }
+    } catch (err) {
+      console.error("Delete user failed:", err);
+      setTableError(err.message || "Unable to delete user.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const filteredUsers = users.filter((item) => {
+    const statusText = isActiveUser(item) ? "active" : "disabled";
+    return `${item.username} ${item.role} ${statusText}`
       .toLowerCase()
-      .includes(search.toLowerCase())
-  );
+      .includes(search.toLowerCase());
+  });
 
   if (!isAdmin) {
     return (
@@ -253,15 +361,54 @@ export default function Users({ currentUser, showToast }) {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search username or role..."
+            placeholder="Search username, role, or status..."
           />
+
+          {tableError && (
+            <div className="users-error users-table-error" role="alert">
+              {tableError}
+            </div>
+          )}
+
+          {resetTarget && (
+            <form className="users-reset-panel" onSubmit={handleResetPasswordSubmit}>
+              <div className="users-reset-info">
+                Reset password for <strong>{resetTarget.username}</strong>
+              </div>
+              <div className="users-reset-controls">
+                <input
+                  type="password"
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  placeholder="New password (8-128 chars)"
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  required
+                />
+                <button
+                  type="submit"
+                  className="users-btn users-btn-primary"
+                  disabled={busyId === resetTarget.id}
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  className="users-btn"
+                  onClick={() => {
+                    setResetTarget(null);
+                    setResetPassword("");
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
 
           {loading ? (
             <div className="users-message">Loading users...</div>
-          ) : error && users.length === 0 ? (
-            <div className="users-message users-error">
-              {error}
-            </div>
           ) : filteredUsers.length === 0 ? (
             <div className="users-message">
               No users found.
@@ -273,40 +420,115 @@ export default function Users({ currentUser, showToast }) {
                   <tr>
                     <th>User</th>
                     <th>Role</th>
+                    <th>Status</th>
                     <th>Created</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
 
                 <tbody>
-                  {filteredUsers.map((item) => (
-                    <tr key={item.id}>
-                      <td>
-                        <div className="users-identity">
-                          <span className="users-avatar">
-                            {item.username?.charAt(0).toUpperCase()}
+                  {filteredUsers.map((item) => {
+                    const isSelf = item.username === currentUser?.username;
+                    const active = isActiveUser(item);
+                    const isBusy = busyId === item.id;
+
+                    return (
+                      <tr key={item.id} className={active ? "" : "users-row-disabled"}>
+                        <td>
+                          <div className="users-identity">
+                            <span className="users-avatar">
+                              {item.username?.charAt(0).toUpperCase()}
+                            </span>
+                            <span>{item.username}</span>
+                            {isSelf && (
+                              <span className="users-you">YOU</span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td>
+                          <select
+                            className={`users-role-select users-role-${item.role}`}
+                            value={item.role}
+                            disabled={isSelf || isBusy}
+                            title={isSelf ? "You cannot change your own admin role" : "Change role"}
+                            onChange={(e) => handleRoleChange(item, e.target.value)}
+                          >
+                            <option value="admin">admin</option>
+                            <option value="analyst">analyst</option>
+                            <option value="viewer">viewer</option>
+                          </select>
+                        </td>
+
+                        <td>
+                          <span
+                            className={`users-status ${active ? "users-status-active" : "users-status-disabled"}`}
+                          >
+                            {active ? "Active" : "Disabled"}
                           </span>
-                          <span>{item.username}</span>
-                          {item.username === currentUser?.username && (
-                            <span className="users-you">YOU</span>
-                          )}
-                        </div>
-                      </td>
+                        </td>
 
-                      <td>
-                        <span
-                          className={`users-role users-role-${item.role}`}
-                        >
-                          {item.role}
-                        </span>
-                      </td>
+                        <td>
+                          {item.created_at
+                            ? new Date(item.created_at).toLocaleDateString()
+                            : "—"}
+                        </td>
 
-                      <td>
-                        {item.created_at
-                          ? new Date(item.created_at).toLocaleDateString()
-                          : "—"}
-                      </td>
-                    </tr>
-                  ))}
+                        <td>
+                          <div className="users-actions">
+                            <button
+                              type="button"
+                              className="users-btn"
+                              disabled={isBusy}
+                              onClick={() => handleOpenReset(item)}
+                            >
+                              Reset Password
+                            </button>
+
+                            <button
+                              type="button"
+                              className="users-btn"
+                              disabled={isSelf || isBusy}
+                              title={isSelf ? "You cannot disable your own account" : undefined}
+                              onClick={() => handleToggleActive(item)}
+                            >
+                              {active ? "Disable" : "Enable"}
+                            </button>
+
+                            {confirmDeleteId === item.id ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="users-btn users-btn-danger"
+                                  disabled={isSelf || isBusy}
+                                  onClick={() => handleDeleteUser(item)}
+                                >
+                                  Confirm
+                                </button>
+                                <button
+                                  type="button"
+                                  className="users-btn"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="users-btn users-btn-danger"
+                                disabled={isSelf || isBusy}
+                                title={isSelf ? "You cannot delete your own account" : undefined}
+                                onClick={() => setConfirmDeleteId(item.id)}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

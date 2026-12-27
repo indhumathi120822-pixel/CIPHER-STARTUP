@@ -63,11 +63,20 @@ export const api = {
 
   logout: () => call("POST", "/api/auth/logout"),
 
-  // USER MANAGEMENT APIs
+  // USER MANAGEMENT APIs (admin only)
   users: () => call("GET", "/api/users"),
 
   createUser: (user) =>
     call("POST", "/api/users", user),
+
+  updateUser: (id, body) =>
+    call("PATCH", `/api/users/${id}`, body),
+
+  resetUserPassword: (id, password) =>
+    call("POST", `/api/users/${id}/password`, { password }),
+
+  deleteUser: (id) =>
+    call("DELETE", `/api/users/${id}`),
 
   latest: (scanId) =>
     call(

@@ -1,5 +1,7 @@
 """FastAPI app: /api/* (100% On-Premise Offline Engine) + serves web/dist frontend."""
 import json
+import os
+import re
 import shutil
 import sqlite3
 from pathlib import Path
@@ -35,6 +37,16 @@ from .score import DEFAULTS, exposed
 DIST = ROOT / "web" / "dist"
 
 
+def _cookie_secure() -> bool:
+    return os.environ.get("MOX_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _safe_filename(raw_name: str | None, fallback: str = "patched-file.txt") -> str:
+    base = Path(raw_name).name if raw_name else fallback
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._")
+    return cleaned[:120] or fallback
+
+
 def _conn():
     conn = db.connect(check_same_thread=False)
     try:
@@ -45,44 +57,65 @@ def _conn():
 
 def _user(
     request: Request,
-    conn: sqlite3.Connection = Depends(_conn)
+    conn: sqlite3.Connection = Depends(_conn),
 ):
     token = request.cookies.get(auth.COOKIE)
-
     payload = auth.read_token(token)
-
-    if not payload or not payload.get("sub"):
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required"
-        )
-
-    username = payload["sub"]
+    if not payload or not payload.get("sub") or not payload.get("jti"):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if auth.is_token_revoked(conn, payload["jti"]):
+        raise HTTPException(status_code=401, detail="Session has been revoked")
 
     row = conn.execute(
-        "SELECT username, role FROM users WHERE username = ?",
-        (username,)
+        "SELECT id, username, role, is_active FROM users WHERE username = ?",
+        (payload["sub"],),
     ).fetchone()
-
-    if not row:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid user session"
-        )
+    if not row or not row["is_active"]:
+        raise HTTPException(status_code=401, detail="Invalid or disabled user session")
 
     return {
+        "id": row["id"],
         "sub": row["username"],
-        "role": row["role"]
+        "role": row["role"],
+        "jti": payload["jti"],
     }
+
+
+def _require_roles(*roles: str):
+    def _dep(u=Depends(_user)):
+        if u["role"] not in roles:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Insufficient permissions (requires: {', '.join(roles)})",
+            )
+        return u
+
+    return _dep
+
+
+_admin = _require_roles("admin")
+_analyst_or_admin = _require_roles("admin", "analyst")
+
 
 class Login(BaseModel):
     username: str
     password: str
 
+
 class UserCreate(BaseModel):
     username: str
     password: str
     role: str = "analyst"
+
+
+class UserUpdate(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+
+
+class PasswordResetReq(BaseModel):
+    password: str
+
 
 class ScanReq(BaseModel):
     path: str | None = None
@@ -384,79 +417,148 @@ def create_app() -> FastAPI:
             "netguard": netguard.counts(),
         }
 
+    # --- Authentication & Session ---
+
     @app.post("/api/auth/login")
-    def login(body: Login, response: Response, conn: sqlite3.Connection = Depends(_conn)):
+    def login(
+        body: Login,
+        request: Request,
+        response: Response,
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        client_ip = request.client.host if request.client else "unknown"
+        if auth.is_login_rate_limited(client_ip, body.username):
+            auth.audit(conn, body.username[:64], "login-rate-limited", client_ip)
+            raise HTTPException(429, "Too many failed login attempts. Try again in a few minutes.")
+
         row = auth.check_login(conn, body.username, body.password)
         if not row:
-            auth.audit(conn, body.username[:64], "login-failed")
+            auth.record_login_failure(client_ip, body.username)
+            auth.audit(conn, body.username[:64], "login-failed", client_ip)
             raise HTTPException(401, "invalid credentials")
+
+        auth.clear_login_failures(client_ip, body.username)
         auth.audit(conn, row["username"], "login-ok")
-        response.set_cookie(auth.COOKIE, auth.make_token(row), httponly=True, samesite="strict", max_age=auth.TTL)
-        return {"username": row["username"], "role": row["role"]}
+        response.set_cookie(
+            auth.COOKIE,
+            auth.make_token(row),
+            httponly=True,
+            secure=_cookie_secure(),
+            samesite="strict",
+            max_age=auth.TTL,
+            path="/",
+        )
+        return {"id": row["id"], "username": row["username"], "role": row["role"]}
 
     @app.post("/api/auth/logout")
-    def logout(response: Response):
-        response.delete_cookie(auth.COOKIE)
+    def logout(
+        request: Request,
+        response: Response,
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        token = request.cookies.get(auth.COOKIE)
+        payload = auth.revoke_token(conn, token)
+        if payload and payload.get("sub"):
+            auth.audit(conn, payload["sub"], "logout")
+        response.delete_cookie(auth.COOKIE, path="/")
         return {"ok": True}
 
     @app.get("/api/auth/me")
     def me(u=Depends(_user)):
-        return {"username": u["sub"], "role": u["role"]}
- 
-        @app.get("/api/users")
-        def list_users(
-            u=Depends(_user),
-            conn: sqlite3.Connection = Depends(_conn)
-        ):
-            if u["role"] != "admin":
-                raise HTTPException(status_code=403, detail="Admin access required")
+        return {"id": u["id"], "username": u["sub"], "role": u["role"]}
 
-            rows = conn.execute(
-                "SELECT id, username, role, created_at FROM users ORDER BY id"
-            ).fetchall()
+    # --- User Management (Admin only) ---
 
-            return [dict(row) for row in rows]
+    @app.get("/api/users")
+    def list_users(u=Depends(_admin), conn: sqlite3.Connection = Depends(_conn)):
+        return auth.list_users(conn)
 
-        @app.post("/api/users", status_code=201)
-        def create_employee(
-            body: UserCreate,
-            u=Depends(_user),
-            conn: sqlite3.Connection = Depends(_conn)
-        ):
-            if u["role"] != "admin":
-                raise HTTPException(status_code=403, detail="Admin access required")
+    @app.post("/api/users", status_code=201)
+    def create_user_endpoint(
+        body: UserCreate,
+        u=Depends(_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        try:
+            created = auth.create_user(conn, body.username, body.password, body.role)
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Username already exists")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        auth.audit(conn, u["sub"], "user-created", f"{created['username']} ({created['role']})")
+        return created
 
-            username = body.username.strip()
+    @app.patch("/api/users/{user_id:int}")
+    def update_user_endpoint(
+        user_id: int,
+        body: UserUpdate,
+        u=Depends(_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        if body.role is None and body.is_active is None:
+            raise HTTPException(status_code=400, detail="No changes provided")
+        updated = None
+        changes = []
+        try:
+            if body.role is not None:
+                updated = auth.update_user_role(conn, user_id, body.role, u["sub"])
+                changes.append(f"role={updated['role']}")
+            if body.is_active is not None:
+                updated = auth.set_user_active(conn, user_id, body.is_active, u["sub"])
+                changes.append(f"active={updated['is_active']}")
+        except KeyError:
+            raise HTTPException(status_code=404, detail="User not found")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-            if not username or len(username) > 64:
-                raise HTTPException(status_code=400, detail="Invalid username")
+        auth.audit(conn, u["sub"], "user-updated", f"{updated['username']}: {', '.join(changes)}")
+        return updated
 
-            if len(body.password) < 8 or len(body.password) > 128:
-                raise HTTPException(status_code=400, detail="Password must be 8-128 characters")
+    @app.post("/api/users/{user_id:int}/password")
+    def reset_password_endpoint(
+        user_id: int,
+        body: PasswordResetReq,
+        u=Depends(_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        try:
+            target = auth.reset_user_password(conn, user_id, body.password)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="User not found")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-            if body.role not in ("admin", "analyst", "viewer"):
-                raise HTTPException(status_code=400, detail="Invalid role")
+        auth.audit(conn, u["sub"], "user-password-reset", target["username"])
+        return {"ok": True, "username": target["username"]}
 
-            try:
-                auth.create_user(conn, username, body.password, body.role)
-            except sqlite3.IntegrityError:
-                raise HTTPException(status_code=409, detail="Username already exists")
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
+    @app.delete("/api/users/{user_id:int}")
+    def delete_user_endpoint(
+        user_id: int,
+        u=Depends(_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
+        try:
+            deleted = auth.delete_user(conn, user_id, u["sub"])
+        except KeyError:
+            raise HTTPException(status_code=404, detail="User not found")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-            auth.audit(conn, u["sub"], "user-created", f"{username} ({body.role})")
+        auth.audit(conn, u["sub"], "user-deleted", f"{deleted['username']} ({deleted['role']})")
+        return {"ok": True, "id": user_id, "username": deleted["username"]}
 
-            return {
-                "message": "User created successfully",
-                "username": username,
-                "role": body.role
-            }
+    # --- Filesystem Browse & Scanning (Analyst / Admin) ---
+
     @app.get("/api/browse")
-    def browse_dir(path: str = "", u=Depends(_user)):
+    def browse_dir(path: str = "", u=Depends(_analyst_or_admin)):
         return browse.list_dir(path)
 
     @app.post("/api/scans")
-    def start_scan(body: ScanReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def start_scan(
+        body: ScanReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         if not body.path or not body.path.strip():
             raise HTTPException(400, "Scan target path is required")
         target = body.path.strip()
@@ -513,7 +615,11 @@ def create_app() -> FastAPI:
             return 5
 
     @app.post("/api/scans/start")
-    def scan_start(body: StartReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def scan_start(
+        body: StartReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         try:
             resolved = _resolve_source(body)
         except (source.SourceError, gitsource.GitError) as e:
@@ -567,7 +673,7 @@ def create_app() -> FastAPI:
         criticality: int | None = Form(None),
         shelf_life_years: int | None = Form(None),
         files: list[UploadFile] = File(...),
-        u=Depends(_user),
+        u=Depends(_analyst_or_admin),
         conn: sqlite3.Connection = Depends(_conn),
     ):
         try:
@@ -617,6 +723,8 @@ def create_app() -> FastAPI:
             resolved.cleanup()
             raise HTTPException(e.status, str(e))
 
+    # --- Projects ---
+
     @app.get("/api/projects/meta")
     def projects_meta(u=Depends(_user)):
         return {
@@ -630,7 +738,11 @@ def create_app() -> FastAPI:
         return projects.list_all(conn)
 
     @app.post("/api/projects")
-    def projects_create(body: ProjectReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def projects_create(
+        body: ProjectReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         try:
             p = projects.create(
                 conn,
@@ -650,7 +762,7 @@ def create_app() -> FastAPI:
     def projects_update(
         project_id: int,
         body: ProjectUpdateReq,
-        u=Depends(_user),
+        u=Depends(_analyst_or_admin),
         conn: sqlite3.Connection = Depends(_conn),
     ):
         try:
@@ -669,6 +781,8 @@ def create_app() -> FastAPI:
             raise HTTPException(422, str(e))
         auth.audit(conn, u["sub"], "project-update", p["name"])
         return p
+
+    # --- Scan Status, Read & Delete ---
 
     @app.get("/api/scans/{job_id}/events")
     def scan_events(job_id: int, request: Request, u=Depends(_user)):
@@ -775,6 +889,48 @@ def create_app() -> FastAPI:
             "unchanged_count": unchanged_count,
         }
 
+    @app.get("/api/scans/history")
+    def scans_history(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+        scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}
+        source_ref_col = "s.source_ref," if "source_ref" in scan_cols else "NULL AS source_ref,"
+        rows = conn.execute(
+            f"""
+            SELECT s.id, s.target, {source_ref_col} s.started_at, s.seconds, s.files_scanned, s.findings_count, s.planes_hit, s.project_id,
+                   COALESCE(p.name, 'Default project') AS project_name,
+                   p.source_ref AS proj_source_ref
+            FROM scans s
+            LEFT JOIN projects p ON p.id = s.project_id
+            ORDER BY s.id DESC LIMIT 50
+            """
+        ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            target_str = d.get("target") or ""
+            ref = d.get("source_ref") or d.get("proj_source_ref")
+            if ref:
+                d["target"] = ref
+            elif "mox-scan-" in target_str or "temp" in target_str.lower() or "tmp" in target_str.lower():
+                d["target"] = d.get("project_name") or Path(target_str).name or "Uploaded project"
+            asset_rows = conn.execute("SELECT data FROM assets WHERE scan_id=?", (r["id"],)).fetchall()
+            d["assets_count"] = len(asset_rows)
+            qv = 0
+            critical = 0
+            for ar in asset_rows:
+                adata = json.loads(ar["data"])
+                if adata.get("breakdown", {}).get("quantum_vulnerable"):
+                    qv += 1
+                if adata.get("tier") == "Critical":
+                    critical += 1
+            d["qv_count"] = qv
+            d["critical_count"] = critical
+            d["duration"] = r["seconds"]
+            d["files"] = r["files_scanned"]
+            d["findings"] = r["findings_count"]
+            d["date"] = r["started_at"]
+            result.append(d)
+        return result
+
     @app.get("/api/scans/{scan_id:int}")
     def scan_get(scan_id: int, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
@@ -783,7 +939,7 @@ def create_app() -> FastAPI:
         return _summary(conn, scan, _assets(conn, scan["id"]))
 
     @app.delete("/api/scans/{scan_id:int}")
-    def scan_delete(scan_id: int, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def scan_delete(scan_id: int, u=Depends(_admin), conn: sqlite3.Connection = Depends(_conn)):
         scan = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
         if not scan:
             raise HTTPException(404, "scan not found")
@@ -808,6 +964,8 @@ def create_app() -> FastAPI:
         auth.audit(conn, u["sub"], "scan-delete", f"Deleted scan #{scan_id} ({scan['target']})")
         return {"ok": True, "id": scan_id}
 
+    # --- Assets & Overrides ---
+
     @app.get("/api/assets")
     def assets(scan_id: int | None = None, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         scan = _latest(conn, scan_id)
@@ -821,7 +979,12 @@ def create_app() -> FastAPI:
         return _asset(conn, row, full=True)
 
     @app.put("/api/assets/{asset_id}/override")
-    def override(asset_id: int, body: OverrideReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def override(
+        asset_id: int,
+        body: OverrideReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         row = conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
         if not row:
             raise HTTPException(404, "asset not found")
@@ -861,7 +1024,11 @@ def create_app() -> FastAPI:
         return _asset(conn, new, full=True)
 
     @app.delete("/api/assets/{asset_id}/override")
-    def override_reset(asset_id: int, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def override_reset(
+        asset_id: int,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         row = conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
         if not row:
             raise HTTPException(404, "asset not found")
@@ -876,12 +1043,18 @@ def create_app() -> FastAPI:
         )
         return _asset(conn, new, full=True)
 
+    # --- Settings (Read: All, Write: Admin) ---
+
     @app.get("/api/settings")
     def get_settings(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         return _settings(conn)
 
     @app.put("/api/settings")
-    def put_settings(body: SettingsReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def put_settings(
+        body: SettingsReq,
+        u=Depends(_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         if body.threat_horizon is not None:
             if not 1 <= body.threat_horizon <= 40:
                 raise HTTPException(422, "threat_horizon must be 1-40")
@@ -896,6 +1069,8 @@ def create_app() -> FastAPI:
             auth.audit(conn, u["sub"], "settings", f"threat_horizon={body.threat_horizon}")
         return _settings(conn)
 
+    # --- Fixes (Read: All, Preview/Apply/Download: Analyst / Admin) ---
+
     def _fix(fn, *a):
         try:
             return fn(*a)
@@ -903,7 +1078,11 @@ def create_app() -> FastAPI:
             raise HTTPException(e.status, str(e))
 
     @app.post("/api/fixes/preview")
-    def fix_preview(body: FixReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def fix_preview(
+        body: FixReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         return _fix(flow.preview, conn, body.finding_id, u["sub"])
 
     @app.get("/api/fixes")
@@ -915,7 +1094,12 @@ def create_app() -> FastAPI:
         return _fix(flow.get, conn, fix_id)
 
     @app.post("/api/fixes/{fix_id}/apply")
-    def fix_apply(fix_id: int, body: ApplyReq, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def fix_apply(
+        fix_id: int,
+        body: ApplyReq,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         r = _fix(flow.apply, conn, fix_id, u["sub"], body.note)
         scan = _latest(conn)
         if scan:
@@ -923,12 +1107,16 @@ def create_app() -> FastAPI:
         return r
 
     @app.get("/api/fixes/{fix_id}/download")
-    def fix_download(fix_id: int, u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
+    def fix_download(
+        fix_id: int,
+        u=Depends(_analyst_or_admin),
+        conn: sqlite3.Connection = Depends(_conn),
+    ):
         row = conn.execute("SELECT * FROM fixes WHERE id=?", (fix_id,)).fetchone()
         if not row:
             raise HTTPException(404, "fix not found")
         f = conn.execute("SELECT * FROM findings WHERE id=?", (row["finding_id"],)).fetchone()
-        filename = Path(row["file"]).name if row["file"] else "patched-file.txt"
+        filename = _safe_filename(row["file"], "patched-file.txt")
         content = None
         if f:
             sf = conn.execute(
@@ -945,6 +1133,8 @@ def create_app() -> FastAPI:
             media_type="text/plain",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    # --- CBOM, Roadmap, Report & Attestations ---
 
     def _cbom(conn, scan_id: int | None = None):
         scan = _latest(conn, scan_id)
@@ -1036,7 +1226,7 @@ def create_app() -> FastAPI:
     def attest_export(
         body: AttestReq,
         scan_id: int | None = None,
-        u=Depends(_user),
+        u=Depends(_analyst_or_admin),
         conn: sqlite3.Connection = Depends(_conn),
     ):
         _, att = _attest(conn, body.sector, scan_id)
@@ -1056,51 +1246,11 @@ def create_app() -> FastAPI:
     def sectors(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
         return attest.sector_view(conn)
 
-    @app.get("/api/audit")
-    def audit_log(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
-        return [dict(r) for r in conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200")]
+    # --- Audit Log (Admin only) ---
 
-    @app.get("/api/scans/history")
-    def scans_history(u=Depends(_user), conn: sqlite3.Connection = Depends(_conn)):
-        scan_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scans)")}
-        source_ref_col = "s.source_ref," if "source_ref" in scan_cols else "NULL AS source_ref,"
-        rows = conn.execute(
-            f"""
-            SELECT s.id, s.target, {source_ref_col} s.started_at, s.seconds, s.files_scanned, s.findings_count, s.planes_hit, s.project_id,
-                   COALESCE(p.name, 'Default project') AS project_name,
-                   p.source_ref AS proj_source_ref
-            FROM scans s
-            LEFT JOIN projects p ON p.id = s.project_id
-            ORDER BY s.id DESC LIMIT 50
-            """
-        ).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            target_str = d.get("target") or ""
-            ref = d.get("source_ref") or d.get("proj_source_ref")
-            if ref:
-                d["target"] = ref
-            elif "mox-scan-" in target_str or "temp" in target_str.lower() or "tmp" in target_str.lower():
-                d["target"] = d.get("project_name") or Path(target_str).name or "Uploaded project"
-            asset_rows = conn.execute("SELECT data FROM assets WHERE scan_id=?", (r["id"],)).fetchall()
-            d["assets_count"] = len(asset_rows)
-            qv = 0
-            critical = 0
-            for ar in asset_rows:
-                adata = json.loads(ar["data"])
-                if adata.get("breakdown", {}).get("quantum_vulnerable"):
-                    qv += 1
-                if adata.get("tier") == "Critical":
-                    critical += 1
-            d["qv_count"] = qv
-            d["critical_count"] = critical
-            d["duration"] = r["seconds"]
-            d["files"] = r["files_scanned"]
-            d["findings"] = r["findings_count"]
-            d["date"] = r["started_at"]
-            result.append(d)
-        return result
+    @app.get("/api/audit")
+    def audit_log(u=Depends(_admin), conn: sqlite3.Connection = Depends(_conn)):
+        return [dict(r) for r in conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200")]
 
     @app.get("/api/reference")
     def nist_reference(u=Depends(_user)):
@@ -1198,9 +1348,6 @@ def create_app() -> FastAPI:
     return app
 
 
-app = create_app()
-
-
 def serve(port: int = 8000):
     import uvicorn
-    uvicorn.run(app, host='127.0.0.1', port=port)
+    uvicorn.run(create_app(), host="127.0.0.1", port=port)
