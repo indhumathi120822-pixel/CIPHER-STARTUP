@@ -1,3 +1,4 @@
+import re
 """Permanent ordering invariants for the risk score (docs/SCORING.md §1.3, §1.4). Regression guard for the
 phase-15 inversion where a hybrid endpoint's X25519 fallback outranked live DES.
 
@@ -27,7 +28,7 @@ def _rules():
         for r in e.get("size_rules", []):
             yield f"{name}-{r['min']}", name, r["min"] or 1, None, None, r["now"], qv
         for curve, r in e.get("curve_rules", {}).items():
-            yield f"{name} {curve}", name, int(curve[2:]), curve, None, r["now"], qv
+            yield f"{name} {curve}", name, int(re.search(r"\d+", curve).group()), curve, None, r["now"], qv
         for mode, r in e.get("mode_rules", {}).items():
             yield f"{name}-{mode}", name, 128, None, mode, r["now"], qv
         if not any(k in e for k in ("size_rules", "curve_rules", "mode_rules")):
