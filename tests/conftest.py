@@ -67,6 +67,13 @@ def _build_synthetic_target(root: Path) -> Path:
         "name": "fixture-app",
         "dependencies": {"node-forge": "1.3.1"},
     }, indent=2))
+    _write(root, "package-lock.json", json.dumps({
+        "name": "fixture-app",
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/node-forge": {"version": "1.3.1"},
+        },
+    }, indent=2))
 
     # Configs plane (weak + hybrid edge nginx)
     _write(root, "conf/nginx.conf", (
@@ -155,6 +162,8 @@ def _build_synthetic_target(root: Path) -> Path:
 def _isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("MOX_DATA", str(tmp_path / "data"))
     monkeypatch.setenv("MOX_DB", str(tmp_path / "data" / "mox.db"))
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("MOX_HOSTED", raising=False)
 
 
 @pytest.fixture(scope="session")

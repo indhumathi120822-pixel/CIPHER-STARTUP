@@ -1,4 +1,5 @@
 """FastAPI app: /api/* (100% On-Premise Offline Engine) + serves web/dist frontend."""
+import asyncio
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from .score import DEFAULTS, exposed
 
 DIST = ROOT / "web" / "dist"
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
+_MAX_UPLOAD_MB_CEILING = 2048      # 2 GB hard upper safety cap
 
 
 def _cookie_secure() -> bool:
@@ -46,7 +48,13 @@ def _cookie_secure() -> bool:
 def _cors_origins() -> list[str]:
     raw = os.environ.get("MOX_CORS_ORIGINS", "").strip()
     if raw:
-        return [o.strip() for o in raw.split(",") if o.strip()]
+        origins = [o.strip() for o in raw.split(",") if o.strip()]
+        if any(o == "*" for o in origins):
+            raise ValueError(
+                "MOX_CORS_ORIGINS cannot contain '*' when allow_credentials=True. "
+                "List explicit allowed origins (comma-separated)."
+            )
+        return origins
     return [
         "http://127.0.0.1:8000",
         "http://localhost:8000",
@@ -60,9 +68,10 @@ def _cors_origins() -> list[str]:
 def _max_upload_bytes() -> int:
     raw = os.environ.get("MOX_MAX_UPLOAD_MB", "100").strip()
     try:
-        mb = max(1, int(raw))
+        mb = int(raw)
     except ValueError:
         mb = 100
+    mb = max(1, min(mb, _MAX_UPLOAD_MB_CEILING))
     return mb * 1024 * 1024
 
 
@@ -81,8 +90,8 @@ def _cleanup_dir(path: Path):
 async def _write_upload_chunked(upload: UploadFile, dest_file: Path, remaining_budget: int) -> int:
     """Stream an UploadFile directly to disk in 1 MB chunks, enforcing remaining_budget."""
     written = 0
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
     try:
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
         with dest_file.open("wb") as out:
             while True:
                 chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
@@ -95,6 +104,12 @@ async def _write_upload_chunked(upload: UploadFile, dest_file: Path, remaining_b
                         detail=f"Upload exceeds maximum allowed size ({_max_upload_bytes() // (1024 * 1024)} MB)",
                     )
                 out.write(chunk)
+    except HTTPException:
+        dest_file.unlink(missing_ok=True)
+        raise
+    except OSError as e:
+        dest_file.unlink(missing_ok=True)
+        raise HTTPException(status_code=507, detail=f"Storage error while saving upload: {e.strerror or e}")
     except Exception:
         dest_file.unlink(missing_ok=True)
         raise
@@ -132,7 +147,7 @@ async def _stream_upload(kind: str, files: list[UploadFile]) -> source.Resolved:
             tmp_archive = dest / f"_upload_{_safe_filename(name, 'archive.zip')}"
             await _write_upload_chunked(files[0], tmp_archive, budget)
             try:
-                extract.extract(tmp_archive, dest)
+                await asyncio.to_thread(extract.extract, tmp_archive, dest)
             finally:
                 tmp_archive.unlink(missing_ok=True)
         elif kind == "container":
@@ -503,6 +518,7 @@ def _summary(conn, scan, assets: list[dict]) -> dict:
 
 
 def create_app() -> FastAPI:
+    allowed_origins = _cors_origins()
     conn = db.connect()
     db.ensure_default_project(conn)
     conn.close()
@@ -513,7 +529,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=_cors_origins(),
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

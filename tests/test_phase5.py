@@ -48,7 +48,7 @@ def test_attestation_has_no_path_or_host_and_signature_verifies(demo_dir):
     assert att["assets"]["total"] == s["assets"] and 0 <= att["readiness_index"] <= 100
     assert all(c["ok"] for c in attest.self_check(conn, att, s["scan_id"]))
     forged = copy.deepcopy(att)
-    forged["assets"]["hndl_exposed"] = 0
+    forged["assets"]["hndl_exposed"] = att["assets"]["hndl_exposed"] + 1
     assert not attest.verify(forged, conn)
     leaky = copy.deepcopy(att)
     leaky["sector"] = "10.1.2.3"

@@ -55,7 +55,7 @@ def _make_finding(
     ecosystem: str,
     transitive: bool = False,
 ) -> Finding:
-    conf = "medium" if transitive else "high"
+    conf = "low" if transitive else "high"
     return Finding(
         NAME,
         lib,
