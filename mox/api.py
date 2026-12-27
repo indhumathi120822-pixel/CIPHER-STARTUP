@@ -138,7 +138,7 @@ async def _stream_upload(kind: str, files: list[UploadFile]) -> source.Resolved:
     budget = _max_upload_bytes()
 
     try:
-        if kind == "archive":
+        if kind in ("archive", "upload"):
             if len(files) != 1:
                 raise source.SourceError("upload exactly one archive")
             name = names[0]
