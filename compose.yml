@@ -3,19 +3,29 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-
+    image: mox-scanner:1.0.0
     container_name: mox-app
-
     ports:
-      - "127.0.0.1:8000:8000"
-
+      - "${MOX_BIND_ADDR:-127.0.0.1}:8000:8000"
     environment:
-      PORT: "8000"
+      MOX_HOST: "0.0.0.0"
+      MOX_PORT: "8000"
       MOX_DATA: /app/runtime-data
-
+      MOX_DB: /app/runtime-data/mox.db
+      MOX_SECRET: "${MOX_SECRET:-}"
+      MOX_COOKIE_SECURE: "${MOX_COOKIE_SECURE:-0}"
+      MOX_CORS_ORIGINS: "${MOX_CORS_ORIGINS:-}"
+      MOX_MAX_UPLOAD_MB: "${MOX_MAX_UPLOAD_MB:-100}"
+      MOX_MAX_CONCURRENT_SCANS: "${MOX_MAX_CONCURRENT_SCANS:-4}"
     volumes:
       - mox-data:/app/runtime-data
-
+    read_only: true
+    tmpfs:
+      - /tmp:size=256M,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:

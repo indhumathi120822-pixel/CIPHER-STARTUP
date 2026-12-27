@@ -1,0 +1,33 @@
+MOX Enterprise Evaluation & Proprietary Software License
+Copyright (c) 2026  MOX Security. All rights reserved.
+
+1. Grant of Limited Evaluation License
+Permission is hereby granted, free of charge, to academic reviewers, incubation
+committees, and prospective pilot organizations to inspect, install, and execute
+this software solely for internal evaluation, security review, and non-commercial
+testing purposes.
+
+2. Restrictions
+Unless expressly authorized in a separate written commercial agreement with the
+copyright holder, you may not:
+  (a) redistribute, sell, sublicense, lease, or offer this software as a hosted
+      service or managed product to third parties;
+  (b) remove, alter, or obscure copyright, attribution, or security notices;
+  (c) use this software to build a competing commercial scanning product.
+
+3. Commercial Licensing & Open-Core Intent
+Production enterprise deployment, air-gapped update bundles, commercial support,
+and redistribution rights require a separate commercial license agreement.
+Individual components may be dual-licensed under Apache-2.0 in future releases
+at the copyright holder's sole discretion via explicit notice.
+
+4. Third-Party Dependencies
+Third-party libraries referenced by this software remain governed by their
+respective open-source licenses.
+
+5. Disclaimer of Warranty
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OF THIS SOFTWARE.
