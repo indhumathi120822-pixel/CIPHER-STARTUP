@@ -14,7 +14,7 @@ const PRIORITY_ORDER = { P1: 1, P2: 2, P3: 3, P4: 4 };
 export default function Dashboard({ latestScan, assets = [], onNavigate, onOpenAsset }) {
   const [filter, setFilter] = useState("ALL");
 
-  if (!latestScan || (!(latestScan.scan || latestScan) && !latestScan.id)) {
+  if (!latestScan) {
     return (
       <section className="page on" id="p-dash">
         <div className="ph">
