@@ -155,7 +155,7 @@ def summarize_assets(assets: list[dict]) -> dict:
     )
     hndl_count = sum(
         1 for a in assets
-        if ((a.get("breakdown") or {}).get("mosca") or {}).get("exposure", 0) > 0
+        if (((a.get("breakdown") or {}).get("mosca") or {}).get("exposure") or 0)) > 0
         and (a.get("breakdown") or {}).get("quantum_vulnerable")
     )
 
