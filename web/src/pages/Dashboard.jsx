@@ -14,7 +14,7 @@ const PRIORITY_ORDER = { P1: 1, P2: 2, P3: 3, P4: 4 };
 export default function Dashboard({ latestScan, assets = [], onNavigate, onOpenAsset }) {
   const [filter, setFilter] = useState("ALL");
 
-  if (!latestScan) {
+  if (!latestScan || (!latestScan.scan && !latestScan.id)) {
     return (
       <section className="page on" id="p-dash">
         <div className="ph">
@@ -41,7 +41,7 @@ export default function Dashboard({ latestScan, assets = [], onNavigate, onOpenA
     );
   }
 
-  const scan = latestScan.scan;
+  const scan = latestScan.scan || latestScan;
   const targetName = scan.target ? scan.target.split(/[\\/]/).pop() : "Unnamed project";
   const filesCount = scan.files_scanned || 0;
   const planesCount = latestScan.kpi?.planes ?? (scan.planes ? Object.keys(scan.planes).length : 0);
