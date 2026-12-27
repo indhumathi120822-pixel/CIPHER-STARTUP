@@ -1,5 +1,4 @@
 """Plane 6 - Enterprise & Government-Grade Container Scanner (Docker/OCI tars & Dockerfiles)."""
-import io
 import json
 import re
 import tarfile
@@ -10,8 +9,9 @@ from ..models import Finding
 from . import read_text
 
 NAME = "containers"
-MAX_EXTRACT = 1024 * 1024 * 1024  # 1 GB total layer extraction limit
-MAX_MEMBER_BYTES = 128 * 1024 * 1024  # 128 MB max single file in memory
+MAX_EXTRACT = 1024 * 1024 * 1024       # 1 GB total layer extraction limit
+MAX_MEMBER_BYTES = 128 * 1024 * 1024   # 128 MB max single layer tarball
+CHUNK_BYTES = 1024 * 1024              # 1 MB streaming copy chunks
 
 _CRYPTO_PKG = re.compile(
     r"\b(openssl|libssl|gnutls|wolfssl|mbedtls|boringssl|nss|openssh(?:-server|-client)?)"
@@ -59,6 +59,20 @@ def _tag(findings: list[Finding], layer: int, image: str | None) -> list[Finding
     return findings
 
 
+def _copy_bounded(src, dst, max_bytes: int) -> int:
+    written = 0
+    while True:
+        chunk = src.read(CHUNK_BYTES)
+        if not chunk:
+            break
+        written += len(chunk)
+        if written > max_bytes:
+            raise OSError(f"container layer exceeds {max_bytes // (1024 * 1024)} MB limit")
+        dst.write(chunk)
+    dst.flush()
+    return written
+
+
 def scan(path: Path, rel: str, ctx) -> list[Finding]:
     low = path.name.lower()
     if low.startswith(("dockerfile", "containerfile")):
@@ -68,19 +82,31 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
     out = []
     try:
         with tarfile.open(path, "r:*") as image:
+            manifest_file = image.extractfile("manifest.json")
+            if manifest_file is None:
+                return []
             try:
-                manifest = json.load(image.extractfile("manifest.json"))
-            except (KeyError, ValueError, AttributeError):
+                manifest = json.load(manifest_file)
+            except (ValueError, TypeError):
                 return []
             total = 0
             for entry in manifest:
                 tags = entry.get("RepoTags") or [None]
                 for n, layer in enumerate(entry.get("Layers", [])):
                     member = image.extractfile(layer)
-                    if member is None or member.size > MAX_MEMBER_BYTES:
+                    if member is None:
                         continue
                     with tempfile.TemporaryDirectory(prefix="mox-layer-") as tmp:
-                        with tarfile.open(fileobj=io.BytesIO(member.read()), mode="r:*") as lt:
+                        layer_tar_path = Path(tmp) / "_layer.tar"
+                        extract_root = Path(tmp) / "fs"
+                        extract_root.mkdir()
+                        with open(layer_tar_path, "wb") as lf:
+                            try:
+                                _copy_bounded(member, lf, MAX_MEMBER_BYTES)
+                            except OSError as exc:
+                                ctx.errors.append(f"skipped container layer {n} in {rel}: {exc}")
+                                continue
+                        with tarfile.open(layer_tar_path, mode="r:*") as lt:
                             for m in lt:
                                 if not (m.isfile() or m.isdir()):
                                     continue
@@ -89,8 +115,9 @@ def scan(path: Path, rel: str, ctx) -> list[Finding]:
                                 total += m.size if m.isfile() else 0
                                 if total > MAX_EXTRACT:
                                     raise OSError("image extraction limit exceeded")
-                                lt.extract(m, tmp, filter="data")
-                        found = ctx.scan_tree(Path(tmp), prefix=f"{rel}!/", depth=ctx.depth + 1)
+                                lt.extract(m, extract_root, filter="data")
+                        layer_tar_path.unlink(missing_ok=True)
+                        found = ctx.scan_tree(extract_root, prefix=f"{rel}!/", depth=ctx.depth + 1)
                         out += _tag(found, n, tags[0])
     except (tarfile.TarError, OSError, KeyError) as exc:
         ctx.errors.append(f"could not read container image {rel}: {exc}")

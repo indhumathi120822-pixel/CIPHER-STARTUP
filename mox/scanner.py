@@ -19,6 +19,31 @@ MAX_SCAN_FILE_BYTES = 100 * 1024 * 1024   # 100 MB per-file safety cap against R
 MAX_DB_SNAPSHOT_BYTES = 512 * 1024        # 512 KB cap for storing source text snapshots in local SQLite
 
 
+def _parse_probe_endpoint(raw: str) -> tuple[str, int]:
+    """Parse `host:port` or `[ipv6]:port` safely and validate port 1..65535."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("empty TLS probe endpoint")
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1 or end + 1 >= len(s) or s[end + 1] != ":":
+            raise ValueError(f"invalid IPv6 endpoint '{raw}'; expected [host]:port")
+        host = s[1:end]
+        port_s = s[end + 2:]
+    else:
+        host, sep, port_s = s.rpartition(":")
+        if not sep:
+            raise ValueError(f"invalid endpoint '{raw}'; expected host:port")
+        host = host or "127.0.0.1"
+    try:
+        port = int(port_s)
+    except ValueError as exc:
+        raise ValueError(f"invalid port '{port_s}' in '{raw}'") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port out of range (1-65535): {port}")
+    return host, port
+
+
 def _load_ignore_patterns(root: Path) -> list[str]:
     """Read optional .moxignore patterns from target root so enterprises can exclude test/mock trees."""
     ignore_file = Path(root) / ".moxignore"
@@ -134,10 +159,15 @@ class Ctx:
             dirnames[:] = kept_dirs
             for name in sorted(filenames):
                 p = Path(dirpath, name)
-                if p.suffix.lower() in SKIP_SUFFIXES or not p.is_file():
+                if p.suffix.lower() in SKIP_SUFFIXES:
                     continue
-                if p.is_symlink() and base not in p.resolve().parents:
-                    continue  # never read outside the folder the user chose
+                try:
+                    if not p.is_file():
+                        continue
+                    if p.is_symlink() and base not in p.resolve().parents:
+                        continue  # never read outside the folder the user chose
+                except OSError:
+                    continue
                 f_rel = f"{rel_dir}/{name}" if rel_dir != "." else name
                 if patterns and _is_ignored(f_rel, name, patterns):
                     continue
@@ -286,12 +316,11 @@ def scan(target: str | Path, probe: str | None = None, probes: list[str] | None 
     findings = ctx.scan_tree(target, plan=plan)
     for raw in probe_list:
         t = time.perf_counter()
-        host, _, port_s = raw.rpartition(":")
-        host = host or "127.0.0.1"
         got: list[Finding] = []
         try:
+            host, port = _parse_probe_endpoint(raw)
             tls_policy.check(host, tls_authorized)
-            got = tls.probe(host, int(port_s))
+            got = tls.probe(host, port, allow_external=tls_authorized)
             ctx.files_scanned += 1
         except (OSError, ValueError) as e:
             ctx.plane_err.setdefault(tls.NAME, []).append(f"probe {raw} failed: {e}")
