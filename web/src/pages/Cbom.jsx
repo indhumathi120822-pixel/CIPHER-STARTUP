@@ -1,6 +1,14 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { api } from "../api";
-import { Download, Sliders, RotateCcw, Check, X, ShieldCheck, AlertCircle } from "lucide-react";
+import {
+  Download,
+  Sliders,
+  RotateCcw,
+  Check,
+  X,
+  ShieldCheck,
+  AlertCircle,
+} from "lucide-react";
 
 const PRIORITY_MAP = {
   P1: { code: "P1", pill: "p1" },
@@ -11,7 +19,15 @@ const PRIORITY_MAP = {
 
 const PRIORITY_ORDER = { P1: 1, P2: 2, P3: 3, P4: 4 };
 
-export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, showToast }) {
+export default function Cbom({
+  role,
+  selectedScanId,
+  assets = [],
+  onAssetUpdated,
+  showToast,
+}) {
+  const canEdit = role === "admin" || role === "analyst";
+
   const [cbomData, setCbomData] = useState(null);
   const [loading, setLoading] = useState(true);
 
@@ -34,7 +50,8 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
   const [saving, setSaving] = useState(false);
   const [selectedCompRef, setSelectedCompRef] = useState(null);
 
-  const loadCbom = async () => {
+  const loadCbom = useCallback(async () => {
+    setLoading(true);
     try {
       const res = await api.cbom(selectedScanId);
       setCbomData(res);
@@ -44,28 +61,42 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedScanId]);
 
   useEffect(() => {
     loadCbom();
-  }, [selectedScanId]);
+  }, [loadCbom]);
+
+  const closeEditPanel = useCallback(() => {
+    setEditingAsset(null);
+  }, []);
+
+  useEffect(() => {
+    if (!editingAsset) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !saving) closeEditPanel();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingAsset, saving, closeEditPanel]);
 
   const openEditPanel = (asset) => {
+    if (!canEdit) return;
     setEditingAsset(asset);
     setPriorityOverride(asset.priority_override || "Auto");
     setCriticality(asset.breakdown?.criticality || 2);
-    setShelfLifeX(asset.breakdown?.mosca?.x !== undefined ? String(asset.breakdown.mosca.x) : "");
+    setShelfLifeX(
+      asset.breakdown?.mosca?.x !== undefined
+        ? String(asset.breakdown.mosca.x)
+        : ""
+    );
     setOwner(asset.owner || "");
     setStatus(asset.status || "Open");
     setNotes(asset.notes || "");
   };
 
-  const closeEditPanel = () => {
-    setEditingAsset(null);
-  };
-
   const handleSaveOverride = async () => {
-    if (!editingAsset) return;
+    if (!canEdit || !editingAsset) return;
     setSaving(true);
     try {
       const body = {
@@ -89,7 +120,7 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
   };
 
   const handleResetOverride = async () => {
-    if (!editingAsset) return;
+    if (!canEdit || !editingAsset) return;
     setSaving(true);
     try {
       await api.overrideReset(editingAsset.id);
@@ -109,7 +140,9 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
       if (showToast) showToast("Downloading mox-cbom.cdx.json…");
       if (cbomData?.bom) {
         const bomObj = cbomData.bom;
-        const blob = new Blob([JSON.stringify(bomObj, null, 2)], { type: "application/json" });
+        const blob = new Blob([JSON.stringify(bomObj, null, 2)], {
+          type: "application/json",
+        });
         const objUrl = window.URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = objUrl;
@@ -121,9 +154,20 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
         if (showToast) showToast("mox-cbom.cdx.json downloaded");
         return;
       }
-      const url = selectedScanId ? `/api/cbom/download?scan_id=${selectedScanId}` : "/api/cbom/download";
+      const url = selectedScanId
+        ? `/api/cbom/download?scan_id=${selectedScanId}`
+        : "/api/cbom/download";
       const res = await fetch(url, { credentials: "include" });
-      if (!res.ok) throw new Error("Download failed");
+      if (!res.ok) {
+        let msg = `Download failed (HTTP ${res.status})`;
+        try {
+          const data = await res.json();
+          if (data?.detail) msg = String(data.detail);
+        } catch {
+          // Response body was not JSON
+        }
+        throw new Error(msg);
+      }
       const blob = await res.blob();
       const objUrl = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -142,7 +186,10 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
   const componentsCount = cbomData?.components || assets.length || 0;
   const cbomVersion = cbomData?.version || 1;
   const serialNumber = cbomData?.bom?.serialNumber || "urn:uuid:—";
-  const shortSerial = serialNumber.length > 24 ? serialNumber.slice(0, 18) + "…" + serialNumber.slice(-4) : serialNumber;
+  const shortSerial =
+    serialNumber.length > 24
+      ? serialNumber.slice(0, 18) + "…" + serialNumber.slice(-4)
+      : serialNumber;
 
   // Selected or first component JSON for display
   const componentsList = cbomData?.bom?.components || [];
@@ -156,11 +203,14 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
         <div>
           <h1>Cryptographic Bill of Materials</h1>
           <p>
-            CycloneDX 1.6 standard CBOM. Component priorities and metadata can be edited and audited.
+            CycloneDX 1.6 standard CBOM.{" "}
+            {canEdit
+              ? "Component priorities and metadata can be edited and audited."
+              : "Read-only view — inspect component JSON or download the full CBOM."}
           </p>
         </div>
         <div className="act">
-          <button className="btn gr" onClick={downloadJSON}>
+          <button type="button" className="btn gr" onClick={downloadJSON}>
             <Download size={15} /> Download JSON
           </button>
         </div>
@@ -177,14 +227,27 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
         </div>
         <div className="stat">
           <div className="lb">Schema Validation</div>
-          <div className="v" style={{ fontSize: "19px", color: cbomData?.valid ? "var(--ok)" : "var(--p1)" }}>
-            {cbomData?.valid ? (
+          <div
+            className="v"
+            style={{
+              fontSize: "19px",
+              color: loading
+                ? "var(--mut)"
+                : cbomData?.valid
+                ? "var(--ok)"
+                : "var(--p1)",
+            }}
+          >
+            {loading ? (
+              <span>Checking…</span>
+            ) : cbomData?.valid ? (
               <span className="row" style={{ gap: "4px" }}>
                 <ShieldCheck size={18} /> Valid
               </span>
             ) : (
               <span className="row" style={{ gap: "4px" }}>
-                <AlertCircle size={18} /> Errors ({cbomData?.errors?.length || 0})
+                <AlertCircle size={18} /> Errors (
+                {cbomData?.errors?.length || 0})
               </span>
             )}
           </div>
@@ -193,13 +256,30 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
         <div className="stat">
           <div className="lb">Components &amp; Version</div>
           <div className="v" style={{ fontSize: "19px" }}>
-            {componentsCount} <span style={{ fontSize: "13px", color: "var(--mut)", fontWeight: 500 }}>v{cbomVersion}</span>
+            {componentsCount}{" "}
+            <span
+              style={{
+                fontSize: "13px",
+                color: "var(--mut)",
+                fontWeight: 500,
+              }}
+            >
+              v{cbomVersion}
+            </span>
           </div>
           <div className="sub">Increments on edits</div>
         </div>
         <div className="stat">
           <div className="lb">Serial Number</div>
-          <div className="v mono" style={{ fontSize: "14px", overflow: "hidden", textOverflow: "ellipsis" }} title={serialNumber}>
+          <div
+            className="v mono"
+            style={{
+              fontSize: "14px",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+            title={serialNumber}
+          >
             {shortSerial}
           </div>
           <div className="sub">Deterministic UUID</div>
@@ -207,131 +287,199 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
       </div>
 
       {/* 2-Column: Components Table & JSON Preview */}
-      <div className="grid" style={{ gridTemplateColumns: "1.35fr 1fr", gap: "18px" }}>
+      <div
+        className="grid"
+        style={{ gridTemplateColumns: "1.35fr 1fr", gap: "18px" }}
+      >
         {/* Table Column */}
         <div className="card" style={{ padding: 0 }}>
           <div style={{ padding: "16px 20px" }}>
             <h3 style={{ margin: 0 }}>
               Components{" "}
               <span className="rt" style={{ marginLeft: "auto" }}>
-                Click row to view JSON · Click Edit to override
+                {canEdit
+                  ? "Click row to view JSON · Click Edit to override"
+                  : "Click row to view JSON"}
               </span>
             </h3>
           </div>
 
           {assets.length === 0 ? (
-            <div style={{ padding: "30px", textAlign: "center", color: "var(--mut)" }}>
+            <div
+              style={{
+                padding: "30px",
+                textAlign: "center",
+                color: "var(--mut)",
+              }}
+            >
               No cryptographic components identified in this scan.
             </div>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table>
-              <thead>
-                <tr>
-                  <th>Component</th>
-                  <th>Priority</th>
-                  <th>Owner</th>
-                  <th>Status</th>
-                  <th>Score</th>
-                  <th>Location</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sortedAssets.map((a) => {
-                  const alg = a.algorithm || a.label?.split(" ")[0] || "RSA";
-                  const keySize = a.key_size ? `-${a.key_size}` : "";
-                  const locParts = (a.primary_location || a.files?.[0] || "—").split(":");
-                  const bomRef = `mox-asset-${a.id}`;
-                  const isCurrentRow = activeComponent?.["bom-ref"] === bomRef;
-                  const isEdited = Boolean(a.edited || a.priority_override || a.owner || a.status || a.notes);
+                <thead>
+                  <tr>
+                    <th>Component</th>
+                    <th>Priority</th>
+                    <th>Owner</th>
+                    <th>Status</th>
+                    <th>Score</th>
+                    <th>Location</th>
+                    {canEdit && <th>Action</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedAssets.map((a) => {
+                    const alg = a.algorithm || a.label?.split(" ")[0] || "RSA";
+                    const keySize = a.key_size ? `-${a.key_size}` : "";
+                    const locParts = (
+                      a.primary_location ||
+                      a.files?.[0] ||
+                      "—"
+                    ).split(":");
+                    const bomRef = `mox-asset-${a.id}`;
+                    const isCurrentRow =
+                      activeComponent?.["bom-ref"] === bomRef;
+                    const isEdited = Boolean(
+                      a.edited ||
+                        a.priority_override ||
+                        a.owner ||
+                        a.status ||
+                        a.notes
+                    );
 
-                  return (
-                    <tr
-                      key={a.id}
-                      style={{
-                        cursor: "pointer",
-                        background: isCurrentRow ? "rgba(14, 165, 201, 0.07)" : undefined,
-                      }}
-                      onClick={() => setSelectedCompRef(bomRef)}
-                    >
-                      <td>
-                        <div style={{ fontWeight: 700 }}>
-                          {alg}{keySize}
-                        </div>
-                        <div className="mono" style={{ fontSize: "11px", color: "var(--mut)" }}>
-                          {bomRef}
-                        </div>
-                      </td>
-                      <td>
-                        <div className="row" style={{ gap: "4px" }}>
-                          <span
-                            className={`pill ${PRIORITY_MAP[a.priority || "P4"]?.pill || "p4"}`}
-                            title={a.priority_reason || ""}
+                    return (
+                      <tr
+                        key={a.id}
+                        style={{
+                          cursor: "pointer",
+                          background: isCurrentRow
+                            ? "rgba(14, 165, 201, 0.07)"
+                            : undefined,
+                        }}
+                        onClick={() => setSelectedCompRef(bomRef)}
+                      >
+                        <td>
+                          <div style={{ fontWeight: 700 }}>
+                            {alg}
+                            {keySize}
+                          </div>
+                          <div
+                            className="mono"
+                            style={{ fontSize: "11px", color: "var(--mut)" }}
                           >
-                            {a.priority || "P4"}
-                          </span>
-                          {isEdited && (
+                            {bomRef}
+                          </div>
+                        </td>
+                        <td>
+                          <div className="row" style={{ gap: "4px" }}>
                             <span
-                              className="pill"
-                              style={{
-                                background: "rgba(14, 165, 201, 0.15)",
-                                color: "#0B7C99",
-                                fontSize: "10.5px",
-                                fontWeight: 700,
-                              }}
+                              className={`pill ${
+                                PRIORITY_MAP[a.priority || "P4"]?.pill || "p4"
+                              }`}
+                              title={a.priority_reason || ""}
                             >
-                              EDITED
+                              {a.priority || "P4"}
                             </span>
-                          )}
-                        </div>
-                      </td>
-                      <td style={{ fontSize: "12.5px" }}>{a.owner || "—"}</td>
-                      <td>
-                        <span
-                          className="pill"
+                            {isEdited && (
+                              <span
+                                className="pill"
+                                style={{
+                                  background: "rgba(14, 165, 201, 0.15)",
+                                  color: "#0B7C99",
+                                  fontSize: "10.5px",
+                                  fontWeight: 700,
+                                }}
+                              >
+                                EDITED
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ fontSize: "12.5px" }}>
+                          {a.owner || "—"}
+                        </td>
+                        <td>
+                          <span
+                            className="pill"
+                            style={{
+                              fontSize: "11px",
+                              background:
+                                a.status === "Fixed"
+                                  ? "rgba(22, 163, 74, 0.12)"
+                                  : "rgba(100, 116, 139, 0.1)",
+                              color:
+                                a.status === "Fixed"
+                                  ? "var(--ok)"
+                                  : "var(--mut)",
+                            }}
+                          >
+                            {a.status || "Open"}
+                          </span>
+                        </td>
+                        <td>
+                          <b>{Number(a.score || 0).toFixed(1)}</b>
+                        </td>
+                        <td
+                          className="mono"
                           style={{
-                            fontSize: "11px",
-                            background: a.status === "Fixed" ? "rgba(22, 163, 74, 0.12)" : "rgba(100, 116, 139, 0.1)",
-                            color: a.status === "Fixed" ? "var(--ok)" : "var(--mut)",
+                            fontSize: "11.5px",
+                            maxWidth: "160px",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
                           }}
+                          title={a.primary_location || a.files?.[0]}
                         >
-                          {a.status || "Open"}
-                        </span>
-                      </td>
-                      <td><b>{Number(a.score || 0).toFixed(1)}</b></td>
-                      <td className="mono" style={{ fontSize: "11.5px", maxWidth: "160px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.primary_location || a.files?.[0]}>
-                        {locParts[0]}:{locParts[1] || "1"}
-                      </td>
-                      <td>
-                        <button
-                          className="btn cy"
-                          style={{ padding: "4px 8px", fontSize: "11.5px" }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openEditPanel(a);
-                          }}
-                          title="Override priority, owner, status, notes"
-                        >
-                          <Sliders size={12} /> Edit
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
+                          {locParts[0]}:{locParts[1] || "1"}
+                        </td>
+                        {canEdit && (
+                          <td>
+                            <button
+                              type="button"
+                              className="btn cy"
+                              style={{ padding: "4px 8px", fontSize: "11.5px" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditPanel(a);
+                              }}
+                              title="Override priority, owner, status, notes"
+                            >
+                              <Sliders size={12} /> Edit
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* JSON Preview Column */}
-        <div className="card" style={{ padding: 0, display: "flex", flexDirection: "column" }}>
-          <div style={{ padding: "16px 20px", borderBottom: "1px solid var(--bd)" }}>
+        <div
+          className="card"
+          style={{ padding: 0, display: "flex", flexDirection: "column" }}
+        >
+          <div
+            style={{
+              padding: "16px 20px",
+              borderBottom: "1px solid var(--bd)",
+            }}
+          >
             <h3 style={{ margin: 0 }}>
               CycloneDX Component JSON{" "}
               {activeComponent && (
-                <span className="mono" style={{ fontSize: "12px", color: "var(--cy)", fontWeight: 600 }}>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: "12px",
+                    color: "#0B7C99",
+                    fontWeight: 600,
+                  }}
+                >
                   ({activeComponent["bom-ref"]})
                 </span>
               )}
@@ -353,23 +501,48 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
           >
             {activeComponent
               ? JSON.stringify(activeComponent, null, 2)
-              : "{\n  \"message\": \"Select a component to inspect CycloneDX properties\"\n}"}
+              : '{\n  "message": "Select a component to inspect CycloneDX properties"\n}'}
           </pre>
         </div>
       </div>
 
-      {/* Edit Side Panel Drawer */}
-      {editingAsset && (
-        <div className="side-panel-overlay" onClick={closeEditPanel}>
-          <div className="side-panel" onClick={(e) => e.stopPropagation()}>
+      {/* Edit Side Panel Drawer — Admin & Analyst only */}
+      {canEdit && editingAsset && (
+        <div
+          className="side-panel-overlay"
+          onClick={() => {
+            if (!saving) closeEditPanel();
+          }}
+        >
+          <div
+            className="side-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit CBOM component"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="side-panel-header">
               <div>
                 <b style={{ fontSize: "16px" }}>Edit Component</b>
-                <div className="mono" style={{ fontSize: "12px", color: "var(--mut)", marginTop: "2px" }}>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: "12px",
+                    color: "var(--mut)",
+                    marginTop: "2px",
+                  }}
+                >
                   {editingAsset.label} ({editingAsset.algorithm})
                 </div>
               </div>
-              <button className="ib" onClick={closeEditPanel}>
+              <button
+                type="button"
+                className="ib"
+                style={{ color: "var(--mut)" }}
+                aria-label="Close editor"
+                onClick={closeEditPanel}
+                disabled={saving}
+              >
                 <X size={18} />
               </button>
             </div>
@@ -384,14 +557,19 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
                   onChange={(e) => setPriorityOverride(e.target.value)}
                   disabled={saving}
                 >
-                  <option value="Auto">Auto (calculated from CMCS + Mosca)</option>
-                  <option value="P1">P1 — Critical (immediate remediation)</option>
+                  <option value="Auto">
+                    Auto (calculated from CMCS + Mosca)
+                  </option>
+                  <option value="P1">
+                    P1 — Critical (immediate remediation)
+                  </option>
                   <option value="P2">P2 — High (plan for migration)</option>
                   <option value="P3">P3 — Medium (crypto-agility)</option>
                   <option value="P4">P4 — Low (monitor / accepted)</option>
                 </select>
                 <span className="f-desc">
-                  Overrides the calculated risk tier across all dashboards and reports.
+                  Overrides the calculated risk tier across all dashboards and
+                  reports.
                 </span>
               </div>
 
@@ -435,7 +613,9 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
                   onChange={(e) => setOwner(e.target.value)}
                   disabled={saving}
                 />
-                <span className="f-desc">Exported as CycloneDX property mox:owner</span>
+                <span className="f-desc">
+                  Exported as CycloneDX property mox:owner
+                </span>
               </div>
 
               {/* Status */}
@@ -452,7 +632,9 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
                   <option value="Accepted risk">Accepted risk</option>
                   <option value="Fixed">Fixed</option>
                 </select>
-                <span className="f-desc">Exported as CycloneDX property mox:status</span>
+                <span className="f-desc">
+                  Exported as CycloneDX property mox:status
+                </span>
               </div>
 
               {/* Notes */}
@@ -467,12 +649,15 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
                   disabled={saving}
                   style={{ resize: "vertical" }}
                 />
-                <span className="f-desc">Exported as CycloneDX property mox:note</span>
+                <span className="f-desc">
+                  Exported as CycloneDX property mox:note
+                </span>
               </div>
             </div>
 
             <div className="side-panel-footer">
               <button
+                type="button"
                 className="btn"
                 style={{ color: "var(--p3)" }}
                 onClick={handleResetOverride}
@@ -482,10 +667,20 @@ export default function Cbom({ selectedScanId, assets = [], onAssetUpdated, show
                 <RotateCcw size={13} /> Reset to automatic
               </button>
               <div className="row" style={{ gap: "8px" }}>
-                <button className="btn" onClick={closeEditPanel} disabled={saving}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={closeEditPanel}
+                  disabled={saving}
+                >
                   Cancel
                 </button>
-                <button className="btn pri" onClick={handleSaveOverride} disabled={saving}>
+                <button
+                  type="button"
+                  className="btn pri"
+                  onClick={handleSaveOverride}
+                  disabled={saving}
+                >
                   <Check size={14} /> {saving ? "Saving…" : "Save Changes"}
                 </button>
               </div>

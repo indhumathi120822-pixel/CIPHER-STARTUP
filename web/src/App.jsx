@@ -61,7 +61,7 @@ export default function App() {
       const [lat, asts, net] = await Promise.all([
         api.latest(scanId),
         api.assets(scanId),
-        api.netstat()
+        api.netstat(),
       ]);
 
       setLatestScan(lat);
@@ -71,7 +71,7 @@ export default function App() {
           P1: 1,
           P2: 2,
           P3: 3,
-          P4: 4
+          P4: 4,
         };
 
         const sorted = [...asts].sort((a, b) => {
@@ -98,49 +98,50 @@ export default function App() {
     }
   }, []);
 
-  const loadAllScans = useCallback(async (preferredScanId) => {
-    try {
-      const hist = await api.history();
-      const scans = Array.isArray(hist) ? hist : [];
+  const loadAllScans = useCallback(
+    async (preferredScanId) => {
+      try {
+        const hist = await api.history();
+        const scans = Array.isArray(hist) ? hist : [];
 
-      setScansList(scans);
+        setScansList(scans);
 
-      let activeId = null;
+        let activeId = null;
 
-      if (
-        preferredScanId &&
-        scans.some((s) => s.id === preferredScanId)
-      ) {
-        activeId = preferredScanId;
-      } else if (
-        selectedScanId &&
-        scans.some((s) => s.id === selectedScanId)
-      ) {
-        activeId = selectedScanId;
-      } else if (scans.length > 0) {
-        activeId = scans[0].id;
+        if (preferredScanId && scans.some((s) => s.id === preferredScanId)) {
+          activeId = preferredScanId;
+        } else if (
+          selectedScanId &&
+          scans.some((s) => s.id === selectedScanId)
+        ) {
+          activeId = selectedScanId;
+        } else if (scans.length > 0) {
+          activeId = scans[0].id;
+        }
+
+        await loadScanDetails(activeId);
+
+        return activeId;
+      } catch (err) {
+        console.error("Failed to load scan history:", err);
+
+        if (err.status === 401) {
+          setUser(null);
+          setAuthStatus("unauthenticated");
+        }
+
+        return null;
       }
-
-      await loadScanDetails(activeId);
-
-      return activeId;
-    } catch (err) {
-      console.error("Failed to load scan history:", err);
-
-      if (err.status === 401) {
-        setUser(null);
-        setAuthStatus("unauthenticated");
-      }
-
-      return null;
-    }
-  }, [selectedScanId, loadScanDetails]);
+    },
+    [selectedScanId, loadScanDetails]
+  );
 
   // Check existing login session.
   useEffect(() => {
     let active = true;
 
-    api.me()
+    api
+      .me()
       .then(async (sessionUser) => {
         if (!active) return;
 
@@ -159,9 +160,7 @@ export default function App() {
           setUser(null);
           setAuthStatus("unauthenticated");
         } else {
-          setAuthError(
-            err.message || "Unable to connect to MOX server."
-          );
+          setAuthError(err.message || "Unable to connect to MOX server.");
           setAuthStatus("error");
         }
       });
@@ -179,6 +178,7 @@ export default function App() {
     setCurrentPage("scan");
     setSidebarOpen(true);
 
+    setSelectedAssetId(null);
     setSelectedScanId(null);
     setScansList([]);
     setLatestScan(null);
@@ -204,6 +204,7 @@ export default function App() {
     setUser(null);
     setAuthStatus("unauthenticated");
 
+    setSelectedAssetId(null);
     setScansList([]);
     setSelectedScanId(null);
     setLatestScan(null);
@@ -215,29 +216,21 @@ export default function App() {
     setSidebarOpen(true);
   };
 
-  const handleSelectScan = useCallback(async (scanId) => {
-    setSelectedScanId(scanId);
-    await loadScanDetails(scanId);
-  }, [loadScanDetails]);
+  const handleSelectScan = useCallback(
+    async (scanId) => {
+      setSelectedScanId(scanId);
+      await loadScanDetails(scanId);
+    },
+    [loadScanDetails]
+  );
 
   const determinePageFromLocation = useCallback(() => {
-    const hash = window.location.hash
-      .replace("#", "")
-      .toLowerCase();
-
+    const hash = window.location.hash.replace("#", "").toLowerCase();
     const pathname = window.location.pathname.toLowerCase();
 
     if (hash) {
       if (
-        [
-          "scan",
-          "dash",
-          "code",
-          "hist",
-          "cbom",
-          "rem",
-          "users"
-        ].includes(hash)
+        ["scan", "dash", "code", "hist", "cbom", "rem", "users"].includes(hash)
       ) {
         return hash;
       }
@@ -252,19 +245,18 @@ export default function App() {
       pathname.includes("code") ||
       pathname.includes("fix") ||
       pathname.includes("asset")
-    ) return "code";
+    )
+      return "code";
 
     if (
       pathname.includes("hist") ||
       pathname.includes("report") ||
       pathname.includes("audit")
-    ) return "hist";
+    )
+      return "hist";
 
     if (pathname.includes("cbom")) return "cbom";
-    if (
-      pathname.includes("rem") ||
-      pathname.includes("roadmap")
-    ) return "rem";
+    if (pathname.includes("rem") || pathname.includes("roadmap")) return "rem";
 
     return null;
   }, []);
@@ -273,7 +265,6 @@ export default function App() {
     if (authStatus !== "authenticated") return;
 
     const page = determinePageFromLocation();
-
     if (page) {
       setCurrentPage(page);
     } else if (selectedScanId) {
@@ -281,18 +272,13 @@ export default function App() {
     } else {
       setCurrentPage("scan");
     }
-  }, [
-    authStatus,
-    determinePageFromLocation,
-    selectedScanId
-  ]);
+  }, [authStatus, determinePageFromLocation, selectedScanId]);
 
   useEffect(() => {
     if (authStatus !== "authenticated") return;
 
     const handleHash = () => {
       const page = determinePageFromLocation();
-
       if (page) {
         setCurrentPage(page);
       }
@@ -337,17 +323,58 @@ export default function App() {
           display: "grid",
           placeItems: "center",
           padding: "24px",
-          background: "#07111f",
-          color: "#e2e8f0",
-          textAlign: "center"
+          background: "var(--bg)",
+          color: "var(--ink)",
         }}
       >
-        <div>
-          <h2>MOX server unavailable</h2>
-          <p>{authError}</p>
-
-          <button onClick={() => window.location.reload()}>
-            Retry
+        <div
+          className="card"
+          style={{
+            width: "100%",
+            maxWidth: "440px",
+            textAlign: "center",
+            padding: "32px 28px",
+            margin: 0,
+            boxShadow: "0 4px 12px rgba(15, 23, 42, 0.06)",
+          }}
+        >
+          <img
+            src="/mox-icon.svg"
+            alt="MOX"
+            width="44"
+            height="44"
+            style={{
+              borderRadius: "10px",
+              marginBottom: "14px",
+              boxShadow: "0 0 0 1px rgba(14, 165, 201, 0.35)",
+            }}
+          />
+          <h2
+            style={{
+              margin: "0 0 8px",
+              fontSize: "18px",
+              fontWeight: 800,
+              color: "var(--ink)",
+            }}
+          >
+            MOX server unavailable
+          </h2>
+          <p
+            style={{
+              margin: "0 0 20px",
+              fontSize: "13px",
+              color: "var(--mut)",
+              lineHeight: 1.55,
+            }}
+          >
+            {authError || "Unable to connect to the local MOX service."}
+          </p>
+          <button
+            type="button"
+            className="btn pri"
+            onClick={() => window.location.reload()}
+          >
+            Retry connection
           </button>
         </div>
       </div>
@@ -358,6 +385,8 @@ export default function App() {
     return <Login onLogin={handleLogin} />;
   }
 
+  const userRole = user?.role;
+
   return (
     <>
       <Header
@@ -367,42 +396,30 @@ export default function App() {
         netstat={netstat}
         onOpenSettings={() => setShowSettings(true)}
         username={user?.username}
-        role={user?.role}
+        role={userRole}
         onLogout={handleLogout}
+        sidebarOpen={sidebarOpen}
+        onOpenMenu={() => setSidebarOpen((open) => !open)}
       />
-
-      <button
-        type="button"
-        onClick={() => setSidebarOpen((open) => !open)}
-        aria-label={
-          sidebarOpen ? "Close sidebar" : "Open sidebar"
-        }
-        title={
-          sidebarOpen ? "Close sidebar" : "Open sidebar"
-        }
-        style={{
-          position: "fixed",
-          top: "75px",
-          left: sidebarOpen ? "250px" : "10px",
-          zIndex: 1000,
-          cursor: "pointer"
-        }}
-      >
-        {sidebarOpen ? "<" : ">"}
-      </button>
 
       {sidebarOpen && (
         <Sidebar
           currentPage={currentPage}
           onNavigate={handleNavigate}
           latestScan={latestScan}
-          role={user?.role}
+          role={userRole}
         />
       )}
 
-      <main>
+      <main
+        style={{
+          marginLeft: sidebarOpen ? "220px" : "0px",
+          transition: "margin-left 0.18s ease",
+        }}
+      >
         {currentPage === "scan" && (
           <Scan
+            role={userRole}
             onScanComplete={handleScanFinished}
             showToast={showToast}
           />
@@ -410,6 +427,7 @@ export default function App() {
 
         {currentPage === "dash" && (
           <Dashboard
+            role={userRole}
             latestScan={latestScan}
             assets={assets}
             onNavigate={handleNavigate}
@@ -419,19 +437,19 @@ export default function App() {
 
         {currentPage === "code" && (
           <CodeEdit
+            role={userRole}
             assets={assets}
             selectedAssetId={selectedAssetId}
             selectedScanId={selectedScanId}
             latestScan={latestScan}
-            onTriggerRescan={() =>
-              loadScanDetails(selectedScanId)
-            }
+            onTriggerRescan={() => loadScanDetails(selectedScanId)}
             showToast={showToast}
           />
         )}
 
         {currentPage === "hist" && (
           <History
+            role={userRole}
             selectedScanId={selectedScanId}
             onSelectScan={handleSelectScan}
             onScanDeleted={handleScanDeleted}
@@ -442,32 +460,31 @@ export default function App() {
 
         {currentPage === "cbom" && (
           <Cbom
+            role={userRole}
             selectedScanId={selectedScanId}
             assets={assets}
-            onAssetUpdated={() =>
-              loadScanDetails(selectedScanId)
-            }
+            onAssetUpdated={() => loadScanDetails(selectedScanId)}
             showToast={showToast}
           />
         )}
 
         {currentPage === "rem" && (
           <Remediation
+            role={userRole}
             assets={assets}
             selectedScanId={selectedScanId}
+            onOpenAsset={handleOpenAsset}
           />
         )}
 
         {currentPage === "users" && (
-          <Users
-            currentUser={user}
-            showToast={showToast}
-          />
+          <Users currentUser={user} showToast={showToast} />
         )}
       </main>
 
       <SettingsModal
         isOpen={showSettings}
+        role={userRole}
         onClose={() => setShowSettings(false)}
         showToast={showToast}
         onSaved={() => {

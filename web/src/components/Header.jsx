@@ -11,6 +11,7 @@ export default function Header({
   role,
   onLogout,
   onOpenMenu,
+  sidebarOpen = true,
 }) {
   const formatDate = (isoStr) => {
     if (!isoStr) return "";
@@ -28,19 +29,25 @@ export default function Header({
     }
   };
 
+  const isAdmin = role === "admin";
+
   return (
     <header>
       <button
+        type="button"
         className="ib"
-        title="Open Menu"
+        title={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+        aria-label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+        aria-expanded={Boolean(sidebarOpen)}
         onClick={onOpenMenu}
         style={{
           flexShrink: 0,
-          marginRight: "8px"
+          marginRight: "8px",
         }}
       >
         <Menu size={21} />
       </button>
+
       <img
         src="/mox-icon.svg"
         alt=""
@@ -49,13 +56,15 @@ export default function Header({
         style={{ borderRadius: "10px", boxShadow: "0 0 0 1px #0EA5C9" }}
       />
 
-      <div style={{
-        display: "flex",
-        flexDirection: "column",
-        justifyContent: "center",
-        gap: "4px",
-        height: "40px"
-      }}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          justifyContent: "center",
+          gap: "4px",
+          height: "40px",
+        }}
+      >
         <div className="t" style={{ lineHeight: 0, margin: 0 }}>
           <img
             src="/mox-wordmark.svg"
@@ -95,45 +104,65 @@ export default function Header({
       )}
 
       <div className="r">
-        <div style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "8px",
-          marginLeft: "10px"
-        }}>
-          <div style={{
+        <div
+          style={{
             display: "flex",
-            flexDirection: "column",
-            alignItems: "flex-end",
-            lineHeight: 1.4
-          }}>
-            <span style={{
-              color: "#E2E8F0",
-              fontSize: "12px",
-              fontWeight: 600
-            }}>
+            alignItems: "center",
+            gap: "8px",
+            marginLeft: "10px",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-end",
+              lineHeight: 1.4,
+            }}
+          >
+            <span
+              style={{
+                color: "#E2E8F0",
+                fontSize: "12px",
+                fontWeight: 600,
+              }}
+            >
               {username || "User"}
             </span>
-            <span style={{
-              color: "#94A3B8",
-              fontSize: "10px",
-              textTransform: "capitalize"
-            }}>
+            <span
+              style={{
+                color: "#94A3B8",
+                fontSize: "10px",
+                textTransform: "capitalize",
+              }}
+            >
               {role || "user"}
             </span>
           </div>
 
           <button
+            type="button"
             className="ib"
-            title="Settings"
+            title={
+              isAdmin
+                ? "Organisation settings"
+                : "Organisation settings (read-only)"
+            }
+            aria-label={
+              isAdmin
+                ? "Organisation settings"
+                : "Organisation settings (read-only)"
+            }
             onClick={onOpenSettings}
           >
             <Settings size={17} />
           </button>
 
           <button
+            type="button"
             className="ib"
             title="Logout"
+            aria-label="Logout"
             onClick={onLogout}
             style={{ color: "#FCA5A5" }}
           >

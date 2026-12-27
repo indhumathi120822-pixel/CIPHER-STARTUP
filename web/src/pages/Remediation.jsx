@@ -57,7 +57,10 @@ function repl(a) {
   if (["DES", "3DES", "RC4"].includes(x))
     return ["AES-256-GCM", "Grover halves key strength — 256-bit keys stay safe"];
   if (x === "AES")
-    return ["AES-256-GCM (authenticated mode, 256-bit key)", "Grover halves key strength"];
+    return [
+      "AES-256-GCM (authenticated mode, 256-bit key)",
+      "Grover halves key strength",
+    ];
   if (x === "MD5" && loc.includes("passwords"))
     return ["Argon2id for password hashing", "Never use a fast hash for passwords"];
   if (x === "MD5" || x === "SHA-1")
@@ -77,7 +80,8 @@ function assetKey(a, idx) {
   );
 }
 
-export default function Remediation({ assets = [] }) {
+export default function Remediation({ role, assets = [], onOpenAsset }) {
+  const canEdit = role === "admin" || role === "analyst";
   const [expanded, setExpanded] = useState(() => new Set());
 
   const toggleWave = (w) => {
@@ -97,21 +101,35 @@ export default function Remediation({ assets = [] }) {
         <div>
           <h1>Remediation Roadmap</h1>
           <p>
-            What to change first, and what to change it to. Waves are ordered by NIST status,
-            risk and Mosca exposure.
+            What to change first, and what to change it to. Waves are ordered by
+            NIST status, risk and Mosca exposure.
+            {!canEdit && " Click a location to inspect findings (read-only)."}
           </p>
         </div>
       </div>
 
       <div className="card">
         {!hasAssets ? (
-          <div style={{ padding: "36px 20px", textAlign: "center", color: "var(--mut)" }}>
-            <p style={{ margin: 0, fontSize: "14px", fontWeight: 600, color: "var(--ink)" }}>
+          <div
+            style={{
+              padding: "36px 20px",
+              textAlign: "center",
+              color: "var(--mut)",
+            }}
+          >
+            <p
+              style={{
+                margin: 0,
+                fontSize: "14px",
+                fontWeight: 600,
+                color: "var(--ink)",
+              }}
+            >
               No cryptographic assets detected
             </p>
             <p style={{ margin: "6px 0 0", fontSize: "13px" }}>
-              Run a scan on code, certificates, or endpoints to generate migration waves and
-              recommendations.
+              Run a scan on code, certificates, or endpoints to generate
+              migration waves and recommendations.
             </p>
           </div>
         ) : (
@@ -152,6 +170,7 @@ export default function Remediation({ assets = [] }) {
                     const loc = locationOf(a);
                     const r = repl(a);
                     const note = r[1] || "";
+                    const canOpen = Boolean(onOpenAsset && a.id != null);
 
                     return (
                       <div key={assetKey(a, idx)} className="ai">
@@ -186,22 +205,53 @@ export default function Remediation({ assets = [] }) {
                             ({note})
                           </span>
                         )}
-                        <span
-                          className="mono"
-                          style={{
-                            marginLeft: "auto",
-                            fontSize: "11.5px",
-                            color: "var(--mut)",
-                          }}
-                        >
-                          {loc}
-                        </span>
+                        {canOpen ? (
+                          <button
+                            type="button"
+                            className="mono"
+                            onClick={() => onOpenAsset(a.id)}
+                            title={
+                              canEdit
+                                ? "Open in Code Edit to review and remediate"
+                                : "Open in Code Edit (read-only)"
+                            }
+                            style={{
+                              marginLeft: "auto",
+                              fontSize: "11.5px",
+                              color: "#0B7C99",
+                              background: "none",
+                              border: "none",
+                              padding: "2px 4px",
+                              cursor: "pointer",
+                              textDecoration: "underline",
+                            }}
+                          >
+                            {loc}
+                          </button>
+                        ) : (
+                          <span
+                            className="mono"
+                            style={{
+                              marginLeft: "auto",
+                              fontSize: "11.5px",
+                              color: "var(--mut)",
+                            }}
+                          >
+                            {loc}
+                          </span>
+                        )}
                       </div>
                     );
                   })}
 
                   {hiddenCount > 0 && (
-                    <div style={{ fontSize: "12px", color: "var(--mut)", marginTop: "6px" }}>
+                    <div
+                      style={{
+                        fontSize: "12px",
+                        color: "var(--mut)",
+                        marginTop: "6px",
+                      }}
+                    >
                       + {hiddenCount} more
                     </div>
                   )}
@@ -214,7 +264,7 @@ export default function Remediation({ assets = [] }) {
                         marginTop: "8px",
                         fontSize: "12px",
                         fontWeight: 600,
-                        color: "var(--acc, var(--ok))",
+                        color: "#0B7C99",
                         background: "none",
                         border: "none",
                         padding: 0,
